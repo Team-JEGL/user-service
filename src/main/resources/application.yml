@@ -1,0 +1,13 @@
+spring:
+  application:
+    name: user-service
+storage:
+  profile-images:
+    endpoint: ${PROFILE_IMAGES_ENDPOINT}
+    region: ${PROFILE_IMAGES_REGION}
+    bucket: ${PROFILE_IMAGES_BUCKET}
+    access-key: ${PROFILE_IMAGES_ACCESS_KEY}
+    secret-key: ${PROFILE_IMAGES_SECRET_KEY}
+    max-bytes: ${PROFILE_IMAGES_MAX_BYTES}
+    formats: ${PROFILE_IMAGES_FORMATS}
+    presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}

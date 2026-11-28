@@ -35,31 +35,32 @@ class S3ProfileImageStorageTest {
     fun `supports private image storage with the default SDK checksum settings`() {
         createBuckets()
         val app = SpringApplicationBuilder(UserServiceApplication::class.java)
-        app.run(
-            "--storage.profile-images.endpoint=$endpoint",
-            "--storage.profile-images.region=us-east-1",
-            "--storage.profile-images.bucket=$BUCKET",
-            "--storage.profile-images.access-key=$serviceKey",
-            "--storage.profile-images.secret-key=$serviceSecret",
-            "--storage.profile-images.max-bytes=128",
-            "--storage.profile-images.formats=PNG,JPEG",
-            "--storage.profile-images.presign-ttl=3s",
-        ).use { context ->
-            val storage = context.getBean(ProfileImageStorage::class.java)
-            assertThat(storage.read(id)).isNull()
-            assertThrows<IllegalArgumentException> { storage.upload(id, ProfileImageFormat.PNG, ByteArray(129)) }
-            storage.upload(id, ProfileImageFormat.PNG, png)
-            val image = checkNotNull(storage.read(id))
-            assertThat(image.bytes).containsExactly(*png)
-            assertThat(image.contentType).isEqualTo("image/png")
+        app
+            .run(
+                "--storage.profile-images.endpoint=$endpoint",
+                "--storage.profile-images.region=us-east-1",
+                "--storage.profile-images.bucket=$BUCKET",
+                "--storage.profile-images.access-key=$serviceKey",
+                "--storage.profile-images.secret-key=$serviceSecret",
+                "--storage.profile-images.max-bytes=128",
+                "--storage.profile-images.formats=PNG,JPEG",
+                "--storage.profile-images.presign-ttl=3s",
+            ).use { context ->
+                val storage = context.getBean(ProfileImageStorage::class.java)
+                assertThat(storage.read(id)).isNull()
+                assertThrows<IllegalArgumentException> { storage.upload(id, ProfileImageFormat.PNG, ByteArray(129)) }
+                storage.upload(id, ProfileImageFormat.PNG, png)
+                val image = checkNotNull(storage.read(id))
+                assertThat(image.bytes).containsExactly(*png)
+                assertThat(image.contentType).isEqualTo("image/png")
 
-            verifyServiceIsolation(context.getBean(S3Client::class.java))
-            verifySignedAccess(storage)
+                verifyServiceIsolation(context.getBean(S3Client::class.java))
+                verifySignedAccess(storage)
 
-            storage.delete(id)
-            storage.delete(id)
-            assertThat(storage.read(id)).isNull()
-        }
+                storage.delete(id)
+                storage.delete(id)
+                assertThat(storage.read(id)).isNull()
+            }
     }
 
     private fun createBuckets() {
@@ -165,8 +166,7 @@ class S3ProfileImageStorageTest {
                     "-dir=/data",
                     "-s3",
                     "-s3.config=/s3-identities.json",
-                )
-                .withExposedPorts(8333)
+                ).withExposedPorts(8333)
                 .waitingFor(Wait.forHttp("/").forStatusCode(403).withStartupTimeout(Duration.ofMinutes(2)))
     }
 }

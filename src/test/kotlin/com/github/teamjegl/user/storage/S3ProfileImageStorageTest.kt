@@ -140,7 +140,8 @@ class S3ProfileImageStorageTest {
         private val identities =
             """
             {"identities":[
-              {"name":"bootstrap","credentials":[{"accessKey":"$adminKey","secretKey":"$adminSecret"}],"actions":["Admin"]},
+              {"name":"bootstrap","credentials":[{"accessKey":"$adminKey","secretKey":"$adminSecret"}],
+               "actions":["Admin"]},
               {"name":"user-service","credentials":[{"accessKey":"$serviceKey","secretKey":"$serviceSecret"}],
                "actions":["Read:$BUCKET","Write:$BUCKET"]},
               {"name":"other-service","credentials":[{"accessKey":"$otherKey","secretKey":"$otherSecret"}],

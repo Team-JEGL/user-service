@@ -32,7 +32,9 @@ class ProfileImagePolicyTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["../other", "%2e%2e%2f", "x\\..\\y", "/absolute", "1-1-7-8-1", "01a22161-fe80-4000-8000-00000000a001"])
+    @ValueSource(
+        strings = ["../other", "%2e%2e%2f", "x\\..\\y", "/absolute", "1-1-7-8-1", "01a22161-fe80-4000-8000-00000000a001"],
+    )
     fun `rejects noncanonical keys in either identifier`(value: String) {
         val valid = "01a22161-fe80-7000-8000-00000000a001"
         assertThrows<IllegalArgumentException> { ProfileImageId(value, valid) }

@@ -34,7 +34,8 @@ class S3ProfileImageStorageTest {
     @Test
     fun `supports private image storage with the default SDK checksum settings`() {
         createBuckets()
-        SpringApplicationBuilder(UserServiceApplication::class.java).run(
+        val app = SpringApplicationBuilder(UserServiceApplication::class.java)
+        app.run(
             "--storage.profile-images.endpoint=$endpoint",
             "--storage.profile-images.region=us-east-1",
             "--storage.profile-images.bucket=$BUCKET",
@@ -121,12 +122,15 @@ class S3ProfileImageStorageTest {
         presignTtl = Duration.ofMinutes(1),
     )
 
-    class SeaweedContainer(image: DockerImageName) : GenericContainer<SeaweedContainer>(image)
+    class SeaweedContainer(
+        image: DockerImageName,
+    ) : GenericContainer<SeaweedContainer>(image)
 
     companion object {
         private const val BUCKET = "user-service-images"
         private const val OTHER_BUCKET = "other-service"
-        private const val PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII="
+        private const val PNG =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII="
         private val adminKey = UUID.randomUUID().toString()
         private val adminSecret = UUID.randomUUID().toString()
         private val serviceKey = UUID.randomUUID().toString()
@@ -152,7 +156,15 @@ class S3ProfileImageStorageTest {
                     "chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9",
                 ),
             ).withCopyToContainer(Transferable.of(identities), "/s3-identities.json")
-                .withCommand("server", "-ip=localhost", "-dir=/data", "-s3", "-s3.config=/s3-identities.json")
+                .withCommand(
+                    "server",
+                    "-ip=127.0.0.1",
+                    "-ip.bind=0.0.0.0",
+                    "-master.volumeSizeLimitMB=100",
+                    "-dir=/data",
+                    "-s3",
+                    "-s3.config=/s3-identities.json",
+                )
                 .withExposedPorts(8333)
                 .waitingFor(Wait.forHttp("/").forStatusCode(403).withStartupTimeout(Duration.ofMinutes(2)))
     }

@@ -1,5 +1,6 @@
 package com.github.teamjegl.user.storage
 
+@Suppress("MagicNumber") // Binary file signatures are defined by the respective formats.
 enum class ProfileImageFormat(
     val contentType: String,
     private val signature: ByteArray,
@@ -8,8 +9,7 @@ enum class ProfileImageFormat(
     JPEG("image/jpeg", byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte())),
     ;
 
-    internal fun matches(bytes: ByteArray): Boolean =
-        bytes.size >= signature.size && signature.indices.all { bytes[it] == signature[it] }
+    internal fun matches(bytes: ByteArray): Boolean = bytes.size >= signature.size && signature.indices.all { bytes[it] == signature[it] }
 }
 
 internal class ProfileImagePolicy(

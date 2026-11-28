@@ -6,8 +6,6 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
-import software.amazon.awssdk.core.checksums.RequestChecksumCalculation
-import software.amazon.awssdk.core.checksums.ResponseChecksumValidation
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.S3Configuration
@@ -15,6 +13,7 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner
 import java.net.URI
 import java.time.Duration
 
+@Suppress("LongParameterList") // Immutable constructor binding for the storage settings.
 @ConfigurationProperties("storage.profile-images")
 class S3StorageProperties(
     val endpoint: URI,
@@ -56,9 +55,7 @@ class S3StorageConfiguration {
             .region(Region.of(properties.region))
             .credentialsProvider(credentials(properties))
             .serviceConfiguration(s3Options())
-            .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
-            .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED)
-            .overrideConfiguration { it.apiCallTimeout(Duration.ofSeconds(30)).apiCallAttemptTimeout(Duration.ofSeconds(10)) }
+            .overrideConfiguration { it.apiCallTimeout(API_CALL_TIMEOUT).apiCallAttemptTimeout(API_ATTEMPT_TIMEOUT) }
             .build()
 
     @Bean
@@ -94,4 +91,9 @@ class S3StorageConfiguration {
             .pathStyleAccessEnabled(true)
             .chunkedEncodingEnabled(false)
             .build()
+
+    private companion object {
+        val API_CALL_TIMEOUT: Duration = Duration.ofSeconds(30)
+        val API_ATTEMPT_TIMEOUT: Duration = Duration.ofSeconds(10)
+    }
 }

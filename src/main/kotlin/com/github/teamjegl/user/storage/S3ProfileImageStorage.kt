@@ -43,5 +43,10 @@ internal class S3ProfileImageStorage(
             .url()
             .toURI()
 
-    private fun readRequest(id: ProfileImageId): GetObjectRequest = GetObjectRequest.builder().bucket(bucket).key(id.key).build()
+    private fun readRequest(id: ProfileImageId): GetObjectRequest =
+        GetObjectRequest
+            .builder()
+            .bucket(bucket)
+            .key(id.key)
+            .build()
 }

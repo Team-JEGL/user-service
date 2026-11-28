@@ -50,6 +50,7 @@ IAM 정책은 compartment와 `target.bucket.name`으로 제한하고 객체 권�
 - 리전은 실제 버킷 리전을 지정한다.
 - 전용 IAM 사용자의 Customer Secret Key 쌍을 비밀 관리 시스템에서 주입한다.
 - 서명 URL을 사용할 호출자는 서명에 사용한 HTTPS 호스트에 접속할 수 있어야 한다.
+- 요청 체크섬 계산과 응답 체크섬 검증은 AWS SDK 기본 동작을 사용한다. OCI 호환성은 실환경 검증 대기 상태다.
 - 실제 OCI 환경에서는 익명 및 다른 버킷 접근 거부, 객체 CRUD, 서명 GET을 승인된 환경에서 검증한다.
 
 [OCI S3 호환 API](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm)

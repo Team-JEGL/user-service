@@ -4,7 +4,8 @@ create table profile (
     bio varchar(1000),
     locale varchar(6) not null,
     time_zone varchar(64) not null,
-    initial_level integer not null check (initial_level >= 0),
+    level integer not null check (level >= 0),
+    total_experience bigint not null default 0 check (total_experience >= 0),
     revision bigint not null default 0,
     created_at timestamptz not null,
     updated_at timestamptz not null

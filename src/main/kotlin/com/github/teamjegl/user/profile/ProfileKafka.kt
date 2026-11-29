@@ -25,6 +25,8 @@ class ProfileKafka {
             DeadLetterPublishingRecoverer(kafka) { _, _ -> TopicPartition(deadLetterTopic, -1) }.apply {
                 setFailIfSendResultIsError(true)
             }
-        return DefaultErrorHandler(recoverer, FixedBackOff(retryInterval.toMillis(), retryAttempts))
+        return DefaultErrorHandler(recoverer, FixedBackOff(retryInterval.toMillis(), retryAttempts)).apply {
+            addNotRetryableExceptions(InvalidActivationEvent::class.java)
+        }
     }
 }

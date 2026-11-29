@@ -19,7 +19,7 @@ data class Preferences(
 
 data class Growth(
     val level: Int,
-    val totalExperience: Long = 0,
+    val totalExperience: Long,
 )
 
 data class Profile(
@@ -71,7 +71,7 @@ class Profiles(
         jdbc
             .sql(
                 """
-                insert into profile(user_id, nickname, locale, time_zone, initial_level, created_at, updated_at)
+                insert into profile(user_id, nickname, locale, time_zone, level, created_at, updated_at)
                 values (:id, :nickname, :locale, :zone, :level, current_timestamp, current_timestamp)
                 on conflict (user_id) do nothing
                 """.trimIndent(),
@@ -126,7 +126,7 @@ class Profiles(
                     row.getString("nickname"),
                     row.getString("bio"),
                     Preferences(row.getString("locale"), row.getString("time_zone")),
-                    Growth(row.getInt("initial_level")),
+                    Growth(row.getInt("level"), row.getLong("total_experience")),
                     row.getObject("created_at", OffsetDateTime::class.java).toInstant(),
                     row.getObject("updated_at", OffsetDateTime::class.java).toInstant(),
                     row.getLong("revision"),

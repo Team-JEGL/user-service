@@ -4,7 +4,7 @@ Phase 05 사용자 프로필 서비스. Kotlin, Java 25, Spring Boot 4 기반이
 
 ## 프로필
 
-`auth.account.events`의 `auth.account.activated.v1` 중 이메일 인증 완료 이벤트로
+`auth.account.events`의 `auth.account.activated.v1` 이벤트로
 프로필을 생성한다. PostgreSQL 트랜잭션 안에서 이벤트 ID를 inbox에 기록하고 사용자
 ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키와 본문을 검증한다.
 

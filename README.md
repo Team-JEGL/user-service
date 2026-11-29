@@ -1,6 +1,34 @@
 # user-service
 
-Phase 05 프로필 이미지 저장소 선행 작업. Kotlin, Java 25, Spring Boot 4 기반이며 외부 API와 이벤트는 계약 확정 후 추가한다.
+Phase 05 사용자 프로필 서비스. Kotlin, Java 25, Spring Boot 4 기반이다.
+
+## 프로필
+
+`auth.account.events`의 `auth.account.activated.v1` 이벤트로
+프로필을 생성한다. PostgreSQL 트랜잭션 안에서 이벤트 ID를 inbox에 기록하고 사용자
+ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키와 본문을 검증한다.
+
+`GET /api/v1/profiles/me`와 `PATCH /api/v1/profiles/me`는 각각
+`user.profile:read`, `user.profile:write`를 요구한다. PATCH는
+`application/merge-patch+json`과 선택적 `If-Match`를 받는다. 배지 소유권 조회
+모델이 도입되기 전에는 대표 배지 지정 요청에 409를 반환한다. 프로필 생성 이벤트
+발행과 타 서비스의 조회 모델 연동은 후속 작업이다. 토큰 즉시 폐기 검증 전에는
+이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
+
+프로필 생성에 필요한 초기 값은 설정으로 주입한다. 임시 닉네임은 설정한 접두사
+뒤에 사용자 UUID를 붙여 만들고, 초기 레벨은 보상 서비스 정책과 일치시켜야 한다.
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` | user-service PostgreSQL 연결 |
+| `SPRING_KAFKA_BOOTSTRAP_SERVERS` | Kafka 연결 주소 |
+| `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI` | auth-service 토큰의 issuer |
+| `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI` | auth-service JWKS 주소 |
+| `USER_PROFILE_INITIAL_NICKNAME_PREFIX` | 임시 닉네임 접두사, 최대 28자 |
+| `USER_PROFILE_INITIAL_LOCALE`, `USER_PROFILE_INITIAL_TIME_ZONE` | 초기 언어 태그와 IANA 시간대 |
+| `USER_PROFILE_INITIAL_LEVEL` | 승인된 초기 레벨 |
+| `USER_PROFILE_DEAD_LETTER_TOPIC` | 복구 불가 메시지의 별도 Kafka 토픽 |
+| `USER_PROFILE_RETRY_INTERVAL`, `USER_PROFILE_RETRY_ATTEMPTS` | 재시도 간격과 횟수 |
 
 ## 저장소 포트
 

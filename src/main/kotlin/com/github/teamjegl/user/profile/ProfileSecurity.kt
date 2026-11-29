@@ -1,5 +1,6 @@
 package com.github.teamjegl.user.profile
 
+import jakarta.servlet.DispatcherType
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.beans.factory.annotation.Value
@@ -11,6 +12,7 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.http.SessionCreationPolicy
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2Error
 import org.springframework.security.oauth2.core.OAuth2TokenValidator
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult
@@ -21,7 +23,6 @@ import org.springframework.security.oauth2.jwt.JwtIssuerValidator
 import org.springframework.security.oauth2.jwt.JwtTypeValidator
 import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
-import org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint
 import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler
 import org.springframework.security.web.SecurityFilterChain
 import tools.jackson.databind.json.JsonMapper
@@ -49,19 +50,22 @@ class ProfileSecurity {
         http: HttpSecurity,
         json: JsonMapper,
     ): SecurityFilterChain {
-        val bearer = BearerTokenAuthenticationEntryPoint()
         val denied = BearerTokenAccessDeniedHandler()
         return http
             .csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
+                it.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 it.requestMatchers(HttpMethod.GET, MY_PROFILE).hasAuthority("SCOPE_$READ_SCOPE")
                 it.requestMatchers(HttpMethod.PATCH, MY_PROFILE).hasAuthority("SCOPE_$WRITE_SCOPE")
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer { resource ->
                 resource.jwt { }
                 resource.authenticationEntryPoint { request, response, error ->
-                    bearer.commence(request, response, error)
+                    val challenge =
+                        if (error is OAuth2AuthenticationException) "Bearer error=\"invalid_token\"" else "Bearer"
+                    response.setHeader(HttpHeaders.WWW_AUTHENTICATE, challenge)
+                    response.status = HttpStatus.UNAUTHORIZED.value()
                     writeProblem(json, request, response, HttpStatus.UNAUTHORIZED, "AUTH_UNAUTHENTICATED")
                 }
                 resource.accessDeniedHandler { request, response, error ->

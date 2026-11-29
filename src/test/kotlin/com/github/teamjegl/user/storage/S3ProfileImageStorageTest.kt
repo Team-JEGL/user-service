@@ -3,6 +3,7 @@ package com.github.teamjegl.user.storage
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.springframework.boot.WebApplicationType
 import org.springframework.boot.builder.SpringApplicationBuilder
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.wait.strategy.Wait
@@ -34,7 +35,7 @@ class S3ProfileImageStorageTest {
     @Test
     fun `supports private image storage with the default SDK checksum settings`() {
         createBuckets()
-        val app = SpringApplicationBuilder(UserServiceApplication::class.java)
+        val app = SpringApplicationBuilder(S3StorageConfiguration::class.java).web(WebApplicationType.NONE)
         app
             .run(
                 "--storage.profile-images.endpoint=$endpoint",

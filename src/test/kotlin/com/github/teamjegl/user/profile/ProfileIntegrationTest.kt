@@ -132,6 +132,17 @@ class ProfileIntegrationTest {
                     jsonPath("$.revision") { doesNotExist() }
                 }.andReturn()
         val etag = requireNotNull(get.response.getHeader(HttpHeaders.ETAG))
+        mvc
+            .patch(MY_PROFILE) {
+                header(HttpHeaders.AUTHORIZATION, "Bearer editor")
+                contentType = MediaType.APPLICATION_JSON
+                content = """{"bio":"hello"}"""
+            }.andExpect {
+                status { isUnsupportedMediaType() }
+                jsonPath("$.status") { value(415) }
+                jsonPath("$.code") { value("VALIDATION_FAILED") }
+                jsonPath("$.traceId") { isString() }
+            }
         patch("reader", etag, """{"bio":"hello"}""").andExpect {
             status { isForbidden() }
             jsonPath("$.code") { value("AUTH_INSUFFICIENT_SCOPE") }

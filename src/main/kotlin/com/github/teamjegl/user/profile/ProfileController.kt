@@ -2,9 +2,9 @@ package com.github.teamjegl.user.profile
 
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
+import org.springframework.http.HttpStatusCode
 import org.springframework.http.ProblemDetail
 import org.springframework.http.ResponseEntity
-import org.springframework.http.converter.HttpMessageNotReadableException
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.web.bind.annotation.ExceptionHandler
@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.bind.annotation.RestControllerAdvice
+import org.springframework.web.context.request.WebRequest
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler
 import tools.jackson.databind.JsonNode
 import java.net.URI
@@ -57,19 +58,16 @@ class ProfileErrors : ResponseEntityExceptionHandler() {
     @ExceptionHandler(ProfileProblem::class)
     fun profile(error: ProfileProblem): ProblemDetail = problem(error.status, error.code, MY_PROFILE)
 
-    override fun handleHttpMessageNotReadable(
-        ex: HttpMessageNotReadableException,
+    override fun createResponseEntity(
+        body: Any?,
         headers: HttpHeaders,
-        status: org.springframework.http.HttpStatusCode,
-        request: org.springframework.web.context.request.WebRequest,
-    ): ResponseEntity<Any>? =
-        handleExceptionInternal(
-            ex,
-            problem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", MY_PROFILE),
-            headers,
-            status,
-            request,
-        )
+        statusCode: HttpStatusCode,
+        request: WebRequest,
+    ): ResponseEntity<Any> {
+        val status = HttpStatus.valueOf(statusCode.value())
+        val code = if (status.is5xxServerError) "INTERNAL_ERROR" else "VALIDATION_FAILED"
+        return super.createResponseEntity(problem(status, code, MY_PROFILE), headers, status, request)
+    }
 }
 
 internal fun problem(

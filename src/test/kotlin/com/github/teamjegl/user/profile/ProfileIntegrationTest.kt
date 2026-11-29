@@ -100,6 +100,50 @@ class ProfileIntegrationTest {
     }
 
     @Test
+    fun `preferences merge and remain private to the token subject`() {
+        val owner = "01a22161-fe80-7000-8000-00000000a030"
+        val other = "01a22161-fe80-7000-8000-00000000a031"
+        profiles.create(UUID.fromString("01a22161-fe80-7000-8000-00000000ee30"), UUID.fromString(owner))
+        profiles.create(UUID.fromString("01a22161-fe80-7000-8000-00000000ee31"), UUID.fromString(other))
+        stubToken("preferences-owner", owner, "user.profile:read user.profile:write")
+        stubToken("preferences-other", other, "user.profile:read user.profile:write")
+
+        val initial = getPreferences("preferences-owner", owner, "ko-KR", "Asia/Seoul")
+        patch("preferences-owner", initial, """{"preferences":{"locale":"en-US"}}""").andExpect {
+            status { isOk() }
+            jsonPath("$.preferences.timeZone") { value("Asia/Seoul") }
+        }
+        val changed = getPreferences("preferences-owner", owner, "en-US", "Asia/Seoul")
+        assertThat(changed).isNotEqualTo(initial)
+        getPreferences("preferences-other", other, "ko-KR", "Asia/Seoul")
+        patch("preferences-other", changed, """{"preferences":{"timeZone":"Europe/Paris"}}""").andExpect {
+            status { isPreconditionFailed() }
+        }
+        patch("preferences-owner", changed, """{"preferences":{"timeZone":"Europe/Paris"}}""").andExpect {
+            status { isOk() }
+            jsonPath("$.preferences.locale") { value("en-US") }
+        }
+        val latest = getPreferences("preferences-owner", owner, "en-US", "Europe/Paris")
+
+        val invalidPatches =
+            listOf(
+                """{"preferences":null}""",
+                """{"preferences":{"locale":"en-us"}}""",
+                """{"preferences":{"timeZone":"+09:00"}}""",
+                """{"preferences":{"timeZone":null}}""",
+                """{"preferences":{"userId":"$other"}}""",
+            )
+        for (body in invalidPatches) {
+            patch("preferences-owner", latest, body).andExpect {
+                status { isBadRequest() }
+                jsonPath("$.code") { value("VALIDATION_FAILED") }
+            }
+        }
+        assertThat(getPreferences("preferences-owner", owner, "en-US", "Europe/Paris")).isEqualTo(latest)
+        getPreferences("preferences-other", other, "ko-KR", "Asia/Seoul")
+    }
+
+    @Test
     fun `activation accepts social and future reasons and ignores unknown fields`() {
         val social = "01a22161-fe80-7000-8000-00000000a010"
         val future = "01a22161-fe80-7000-8000-00000000a011"
@@ -228,6 +272,24 @@ class ProfileIntegrationTest {
             status { isOk() }
             jsonPath("$.bio") { isEmpty() }
         }
+    }
+
+    private fun getPreferences(
+        token: String,
+        account: String,
+        locale: String,
+        timeZone: String,
+    ): String {
+        val result =
+            mvc
+                .get(MY_PROFILE) { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }
+                .andExpect {
+                    status { isOk() }
+                    jsonPath("$.userId") { value(account) }
+                    jsonPath("$.preferences.locale") { value(locale) }
+                    jsonPath("$.preferences.timeZone") { value(timeZone) }
+                }.andReturn()
+        return requireNotNull(result.response.getHeader(HttpHeaders.ETAG))
     }
 
     private fun patch(

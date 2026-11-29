@@ -2,6 +2,9 @@ spring:
   application:
     name: user-service
   mvc:
+    formcontent:
+      filter:
+        enabled: false
     problemdetails:
       enabled: true
   kafka:

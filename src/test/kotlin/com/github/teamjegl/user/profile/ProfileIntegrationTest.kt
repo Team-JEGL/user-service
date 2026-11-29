@@ -12,6 +12,7 @@ import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.context.ApplicationContext
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -25,6 +26,7 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.patch
 import org.springframework.test.web.servlet.put
+import org.springframework.web.filter.FormContentFilter
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.kafka.KafkaContainer
@@ -68,6 +70,9 @@ class ProfileIntegrationTest {
 
     @Autowired
     private lateinit var mvc: MockMvc
+
+    @Autowired
+    private lateinit var context: ApplicationContext
 
     @MockitoBean
     private lateinit var decoder: JwtDecoder
@@ -229,8 +234,8 @@ class ProfileIntegrationTest {
 
     @Test
     fun `authenticated image upload and replacement use private SeaweedFS storage`() {
-        val owner = "01a22161-fe80-7000-8000-00000000a031"
-        val viewer = "01a22161-fe80-7000-8000-00000000a032"
+        val owner = "01a22161-fe80-7000-8000-00000000a041"
+        val viewer = "01a22161-fe80-7000-8000-00000000a042"
         profiles.create(UUID.randomUUID(), UUID.fromString(owner))
         stubToken("image-owner", owner, "user.profile:write user.profile:read")
         stubToken("image-viewer", viewer, "user.profile:read")
@@ -271,6 +276,30 @@ class ProfileIntegrationTest {
         mvc
             .get(MY_PROFILE) { header(HttpHeaders.AUTHORIZATION, "Bearer image-owner") }
             .andExpect { jsonPath("$.imageUrl") { value(imagePath) } }
+    }
+
+    @Test
+    fun `oversized form PUT is subject to authentication and the upload limit`() {
+        assertThat(context.getBeansOfType(FormContentFilter::class.java)).isEmpty()
+        val owner = "01a22161-fe80-7000-8000-00000000a043"
+        stubToken("form-image-owner", owner, "user.profile:write")
+        val payload = "image=" + "x".repeat(PROFILE_IMAGE_MAX_BYTES)
+        val path = "$MY_PROFILE/image"
+
+        mvc
+            .put(path) {
+                contentType = MediaType.APPLICATION_FORM_URLENCODED
+                content = payload
+            }.andExpect { status { isUnauthorized() } }
+        mvc
+            .put(path) {
+                header(HttpHeaders.AUTHORIZATION, "Bearer form-image-owner")
+                contentType = MediaType.APPLICATION_FORM_URLENCODED
+                content = payload
+            }.andExpect {
+                status { isContentTooLarge() }
+                jsonPath("$.code") { value("PROFILE_IMAGE_TOO_LARGE") }
+            }
     }
 
     private fun upload(

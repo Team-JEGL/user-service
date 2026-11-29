@@ -4,24 +4,61 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
 
 class ProfileImagePolicyTest {
-    private val policy = ProfileImagePolicy(16, setOf(ProfileImageFormat.PNG))
-    private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+    private val png = Base64.getDecoder().decode(S3ProfileImageStorageTest.PNG)
+    private val policy = ProfileImagePolicy(png.size, setOf(ProfileImageFormat.PNG))
 
     @Test
     fun `accepts PNG content up to the configured limit`() {
-        policy.validate(ProfileImageFormat.PNG, png.copyOf(16))
+        policy.validate(ProfileImageFormat.PNG, png)
         assertThat(ProfileImageFormat.PNG.contentType).isEqualTo("image/png")
     }
 
     @Test
-    fun `rejects oversized content mismatched signatures and disabled formats`() {
-        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.PNG, png.copyOf(17)) }
-        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.PNG, png.copyOf(7)) }
-        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.PNG, "not png!".toByteArray()) }
-        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.JPEG, png) }
+    fun `rejects oversized content mismatched formats and disabled formats`() {
+        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.PNG, png.copyOf(png.size + 1)) }
+        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.PNG, jpegFixture()) }
+        assertThrows<IllegalArgumentException> { policy.validate(ProfileImageFormat.JPEG, jpegFixture()) }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProfileImageFormat::class)
+    fun `validates structure and rejects spoofed truncated and trailing data`(format: ProfileImageFormat) {
+        val (bytes, prefixSize) =
+            when (format) {
+                ProfileImageFormat.PNG -> png to 8
+                ProfileImageFormat.JPEG -> jpegFixture() to 3
+                ProfileImageFormat.WEBP -> Base64.getDecoder().decode(WEBP) to 12
+            }
+        assertThat(format.matches(bytes)).isTrue()
+        assertThat(format.matches(bytes.copyOf(prefixSize) + "invalid".toByteArray())).isFalse()
+        assertThat(format.matches(bytes.copyOf(bytes.size - 1))).isFalse()
+        assertThat(format.matches(bytes + "trailing".toByteArray())).isFalse()
+    }
+
+    @Test
+    fun `rejects PNG with bad chunk CRC and WebP with an incomplete chunk`() {
+        val corrupt = png.clone().apply { this[29] = (this[29].toInt() xor 1).toByte() }
+        val webp = Base64.getDecoder().decode(WEBP).apply { this[16] = 23 }
+        assertThat(ProfileImageFormat.PNG.matches(corrupt)).isFalse()
+        assertThat(ProfileImageFormat.WEBP.matches(webp)).isFalse()
+    }
+
+    @Test
+    fun `rejects WebP tail even when RIFF size includes it`() {
+        val bytes = Base64.getDecoder().decode(WEBP) + "trailing".toByteArray()
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(4, bytes.size - 8)
+        assertThat(ProfileImageFormat.WEBP.matches(bytes)).isFalse()
+    }
+
+    private companion object {
+        const val WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuU"
     }
 
     @Test

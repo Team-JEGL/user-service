@@ -1,8 +1,5 @@
 package com.github.teamjegl.user.storage
 
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-
 @Suppress("MagicNumber") // Binary file signatures are defined by the respective formats.
 enum class ProfileImageFormat(
     val contentType: String,
@@ -16,20 +13,11 @@ enum class ProfileImageFormat(
     internal fun matches(bytes: ByteArray): Boolean {
         val hasSignature = bytes.size >= signature.size
         if (!hasSignature || !signature.indices.all { bytes[it] == signature[it] }) return false
-        return this != WEBP || matchesWebP(bytes)
-    }
-
-    private fun matchesWebP(bytes: ByteArray): Boolean {
-        if (bytes.size < 20 || bytes.decodeToString(8, 12) != "WEBP") return false
-        val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val chunkSize = header.getInt(16)
-        return header.getInt(4) == bytes.size - 8 &&
-            chunkSize in 1..bytes.size - 20 &&
-            bytes.decodeToString(12, 16) in webpChunks
-    }
-
-    private companion object {
-        val webpChunks = setOf("VP8 ", "VP8L", "VP8X")
+        return when (this) {
+            PNG -> PngStructure.matches(bytes)
+            JPEG -> JpegStructure.matches(bytes)
+            WEBP -> WebpStructure.matches(bytes)
+        }
     }
 }
 
@@ -48,6 +36,6 @@ internal class ProfileImagePolicy(
     ) {
         require(bytes.size <= maxBytes) { "Image exceeds the configured size limit" }
         require(format in formats) { "Image format is disabled" }
-        require(format.matches(bytes)) { "Image signature does not match the declared format" }
+        require(format.matches(bytes)) { "Invalid image structure for the declared format" }
     }
 }

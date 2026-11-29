@@ -3,6 +3,7 @@ package com.github.teamjegl.user.profile
 import com.github.teamjegl.user.storage.ProfileImageFormat
 import com.github.teamjegl.user.storage.ProfileImageId
 import com.github.teamjegl.user.storage.ProfileImageStorage
+import com.github.teamjegl.user.storage.jpegFixture
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -22,7 +23,7 @@ class ProfileImagesTest {
     private val profiles = mock(Profiles::class.java)
     private val storage = mock(ProfileImageStorage::class.java)
     private val user = UUID.fromString("01a22161-fe80-7000-8000-00000000a031")
-    private val image = byteArrayOf(-1, -40, -1)
+    private val image = jpegFixture()
 
     @Test
     fun `failed upload never updates the database pointer`() {

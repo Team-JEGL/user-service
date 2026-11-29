@@ -133,7 +133,7 @@ class S3ProfileImageStorageTest {
         private const val BUCKET = "user-service-images"
         private const val OTHER_BUCKET = "other-service"
         internal const val PNG =
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII="
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
         private val adminKey = UUID.randomUUID().toString()
         private val adminSecret = UUID.randomUUID().toString()
         private val serviceKey = UUID.randomUUID().toString()

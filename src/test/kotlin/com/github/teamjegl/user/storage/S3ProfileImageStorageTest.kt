@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.springframework.boot.WebApplicationType
 import org.springframework.boot.builder.SpringApplicationBuilder
+import org.springframework.test.context.DynamicPropertyRegistry
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.wait.strategy.Wait
 import org.testcontainers.images.builder.Transferable
@@ -131,7 +132,7 @@ class S3ProfileImageStorageTest {
     companion object {
         private const val BUCKET = "user-service-images"
         private const val OTHER_BUCKET = "other-service"
-        private const val PNG =
+        internal const val PNG =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII="
         private val adminKey = UUID.randomUUID().toString()
         private val adminSecret = UUID.randomUUID().toString()
@@ -153,7 +154,32 @@ class S3ProfileImageStorageTest {
 
         @Container
         @JvmField
-        val seaweed =
+        val seaweed = newSeaweed()
+
+        internal fun registerStorage(
+            container: SeaweedContainer,
+            properties: DynamicPropertyRegistry,
+        ) {
+            val endpoint = URI.create("http://${container.host}:${container.getMappedPort(8333)}")
+            val settings =
+                S3StorageProperties(
+                    endpoint,
+                    "us-east-1",
+                    BUCKET,
+                    adminKey,
+                    adminSecret,
+                    128,
+                    setOf(ProfileImageFormat.PNG),
+                    Duration.ofMinutes(1),
+                )
+            S3StorageConfiguration().s3Client(settings).use { client -> client.createBucket { it.bucket(BUCKET) } }
+            properties.add("storage.profile-images.endpoint") { endpoint }
+            properties.add("storage.profile-images.bucket") { BUCKET }
+            properties.add("storage.profile-images.access-key") { serviceKey }
+            properties.add("storage.profile-images.secret-key") { serviceSecret }
+        }
+
+        internal fun newSeaweed() =
             SeaweedContainer(
                 DockerImageName.parse(
                     "chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9",

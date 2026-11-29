@@ -1,5 +1,6 @@
 package com.github.teamjegl.user.profile
 
+import jakarta.servlet.http.HttpServletRequest
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.HttpStatusCode
@@ -56,7 +57,10 @@ class ProfileProblem(
 @RestControllerAdvice
 class ProfileErrors : ResponseEntityExceptionHandler() {
     @ExceptionHandler(ProfileProblem::class)
-    fun profile(error: ProfileProblem): ProblemDetail = problem(error.status, error.code, MY_PROFILE)
+    fun profile(
+        error: ProfileProblem,
+        request: HttpServletRequest,
+    ): ProblemDetail = problem(error.status, error.code, request.requestURI)
 
     override fun createResponseEntity(
         body: Any?,

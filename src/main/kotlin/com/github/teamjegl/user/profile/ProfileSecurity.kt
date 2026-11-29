@@ -1,0 +1,141 @@
+package com.github.teamjegl.user.profile
+
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+import org.springframework.beans.factory.annotation.Value
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpHeaders
+import org.springframework.http.HttpMethod
+import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
+import org.springframework.security.config.annotation.web.builders.HttpSecurity
+import org.springframework.security.config.http.SessionCreationPolicy
+import org.springframework.security.oauth2.core.OAuth2Error
+import org.springframework.security.oauth2.core.OAuth2TokenValidator
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
+import org.springframework.security.oauth2.jwt.Jwt
+import org.springframework.security.oauth2.jwt.JwtDecoder
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator
+import org.springframework.security.oauth2.jwt.JwtTypeValidator
+import org.springframework.security.oauth2.jwt.JwtValidators
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
+import org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint
+import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler
+import org.springframework.security.web.SecurityFilterChain
+import tools.jackson.databind.json.JsonMapper
+import java.time.Instant
+
+@Configuration(proxyBeanMethods = false)
+class ProfileSecurity {
+    @Bean
+    fun userJwtDecoder(
+        @Value("\${spring.security.oauth2.resourceserver.jwt.issuer-uri}") issuer: String,
+        @Value("\${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") jwks: String,
+    ): JwtDecoder =
+        NimbusJwtDecoder.withJwkSetUri(jwks).jwsAlgorithm(SignatureAlgorithm.RS256).validateType(false).build().apply {
+            setJwtValidator(
+                JwtValidators.createDefaultWithValidators(
+                    JwtTypeValidator("JWT", "at+jwt").apply { setAllowEmpty(true) },
+                    JwtIssuerValidator(issuer),
+                    UserTokenValidator,
+                ),
+            )
+        }
+
+    @Bean
+    fun profileSecurityChain(
+        http: HttpSecurity,
+        json: JsonMapper,
+    ): SecurityFilterChain {
+        val bearer = BearerTokenAuthenticationEntryPoint()
+        val denied = BearerTokenAccessDeniedHandler()
+        return http
+            .csrf { it.disable() }
+            .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
+            .authorizeHttpRequests {
+                it.requestMatchers(HttpMethod.GET, MY_PROFILE).hasAuthority("SCOPE_$READ_SCOPE")
+                it.requestMatchers(HttpMethod.PATCH, MY_PROFILE).hasAuthority("SCOPE_$WRITE_SCOPE")
+                it.anyRequest().denyAll()
+            }.oauth2ResourceServer { resource ->
+                resource.jwt { }
+                resource.authenticationEntryPoint { request, response, error ->
+                    bearer.commence(request, response, error)
+                    writeProblem(json, request, response, HttpStatus.UNAUTHORIZED, "AUTH_UNAUTHENTICATED")
+                }
+                resource.accessDeniedHandler { request, response, error ->
+                    denied.handle(request, response, error)
+                    val scope = requiredScope(request)
+                    if (scope != null) {
+                        val challenge = response.getHeader(HttpHeaders.WWW_AUTHENTICATE)
+                        response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "$challenge, scope=\"$scope\"")
+                    }
+                    val code = if (scope == null) "AUTH_FORBIDDEN" else "AUTH_INSUFFICIENT_SCOPE"
+                    writeProblem(json, request, response, HttpStatus.FORBIDDEN, code)
+                }
+            }.build()
+    }
+
+    private fun requiredScope(request: HttpServletRequest): String? {
+        if (request.requestURI.removePrefix(request.contextPath) != MY_PROFILE) return null
+        return when (request.method) {
+            "GET" -> READ_SCOPE
+            "PATCH" -> WRITE_SCOPE
+            else -> null
+        }
+    }
+
+    private fun writeProblem(
+        json: JsonMapper,
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        status: HttpStatus,
+        code: String,
+    ) {
+        val details = problem(status, code, request.requestURI)
+        response.contentType = MediaType.APPLICATION_PROBLEM_JSON_VALUE
+        json.writeValue(
+            response.outputStream,
+            mapOf(
+                "type" to details.type,
+                "title" to details.title,
+                "status" to details.status,
+                "instance" to details.instance,
+            ) +
+                details.properties.orEmpty(),
+        )
+    }
+}
+
+private const val READ_SCOPE = "user.profile:read"
+private const val WRITE_SCOPE = "user.profile:write"
+
+internal object UserTokenValidator : OAuth2TokenValidator<Jwt> {
+    private const val CLOCK_SKEW_SECONDS = 60L
+
+    override fun validate(token: Jwt): OAuth2TokenValidatorResult {
+        val audience =
+            when (val claim = token.claims["aud"]) {
+                is String -> listOf(claim)
+                is Collection<*> -> claim
+                else -> emptyList<String>()
+            }
+        val userSubject = token.subject?.let(uuid7::matches) == true
+        val userAudience = "user-service" in audience && audience.all { it is String }
+        return if (userAudience && userSubject && validMetadata(token)) {
+            OAuth2TokenValidatorResult.success()
+        } else {
+            OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token"))
+        }
+    }
+
+    private fun validMetadata(token: Jwt): Boolean {
+        val issued = token.issuedAt
+        val expires = token.expiresAt
+        if (issued == null || expires == null) return false
+        val keyId = token.headers["kid"] as? String
+        return keyId?.isNotBlank() == true && expires.isAfter(issued) &&
+            !issued.isAfter(Instant.now().plusSeconds(CLOCK_SKEW_SECONDS))
+    }
+}

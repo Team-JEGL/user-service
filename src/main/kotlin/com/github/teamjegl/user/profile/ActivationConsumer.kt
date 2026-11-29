@@ -1,0 +1,56 @@
+package com.github.teamjegl.user.profile
+
+import org.springframework.kafka.annotation.KafkaListener
+import org.springframework.kafka.support.KafkaHeaders
+import org.springframework.messaging.handler.annotation.Header
+import org.springframework.stereotype.Component
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
+import java.time.Instant
+import java.util.UUID
+
+private const val ACTIVATED = "auth.account.activated.v1"
+
+internal val uuid7 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+@Component
+class ActivationConsumer(
+    private val profiles: Profiles,
+    private val json: JsonMapper,
+) {
+    @KafkaListener(topics = ["auth.account.events"], groupId = "user-service-profile")
+    fun receive(
+        @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) key: String?,
+        body: String,
+    ) {
+        val event = json.readTree(body)
+        require(event.isObject && event.path("type").isString) { "Invalid account event" }
+        if (event.path("type").asString("") != ACTIVATED) return
+        val data = event.path("data")
+        val account = data.path("accountId").asString("")
+        val id = event.path("id").asString("")
+        require(validEnvelope(event, account, key) && uuid7.matches(id)) { "Invalid activation envelope" }
+        require(validInstant(event.path("time")) && validInstant(data.path("activatedAt"))) {
+            "Invalid activation timestamp"
+        }
+        require(data.path("activationReason").isString) { "Missing activation reason" }
+        if (data.path("activationReason").asString("") != "EMAIL_VERIFIED") return
+        profiles.create(UUID.fromString(id), UUID.fromString(account))
+    }
+
+    private fun validEnvelope(
+        event: JsonNode,
+        account: String,
+        key: String?,
+    ): Boolean =
+        uuid7.matches(account) && key == account &&
+            event.path("partitionkey").asString("") == account &&
+            event.path("subject").asString("") == "account/$account" &&
+            event.path("source").asString("") == "/auth-service" &&
+            event.path("specversion").asString("") == "1.0" &&
+            event.path("datacontenttype").asString("") == "application/json" &&
+            event.path("dataschema").asString("") == "urn:team-jegl:contracts:auth-service:event:$ACTIVATED"
+
+    private fun validInstant(node: JsonNode): Boolean =
+        node.isString && node.asString("").endsWith('Z') && runCatching { Instant.parse(node.asString("")) }.isSuccess
+}

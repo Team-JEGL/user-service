@@ -1,7 +1,11 @@
 package com.github.teamjegl.user.profile
 
+import com.github.teamjegl.user.storage.ProfileImageId
+import com.github.teamjegl.user.storage.ProfileImageStorage
 import com.github.teamjegl.user.storage.S3ProfileImageStorageTest
 import com.github.teamjegl.user.storage.UserServiceApplication
+import com.github.teamjegl.user.storage.jpegFixture
+import com.github.teamjegl.user.storage.progressiveJpegFixture
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
@@ -344,6 +348,36 @@ class ProfileIntegrationTest {
                 status { isContentTooLarge() }
                 jsonPath("$.code") { value("PROFILE_IMAGE_TOO_LARGE") }
             }
+    }
+
+    @Test
+    fun `JPEG upload stores and serves only the first image while limiting the original body`() {
+        val owner = "01a22161-fe80-7000-8000-00000000a044"
+        val ownerId = UUID.fromString(owner)
+        val token = "jpeg-owner"
+        val jpeg = jpegFixture()
+        profiles.create(UUID.randomUUID(), ownerId)
+        stubToken(token, owner, "user.profile:write user.profile:read")
+
+        upload(MY_PROFILE_IMAGE, token, jpeg.copyOf(PROFILE_IMAGE_MAX_BYTES + 1))
+            .andExpect { status { isContentTooLarge() } }
+        upload(MY_PROFILE_IMAGE, token, jpeg.copyOf(jpeg.size - 2))
+            .andExpect { status { isUnsupportedMediaType() } }
+
+        val storage = context.getBean(ProfileImageStorage::class.java)
+        for (tail in listOf("<html>metadata</html>".toByteArray(), progressiveJpegFixture())) {
+            upload(MY_PROFILE_IMAGE, token, jpeg + tail).andExpect { status { isNoContent() } }
+            val imageId = requireNotNull(profiles.get(ownerId).imageId)
+            val stored = requireNotNull(storage.read(ProfileImageId(owner, imageId.toString())))
+            assertThat(stored.bytes).isEqualTo(jpeg)
+            mvc
+                .get("/api/v1/profiles/$owner/image") { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }
+                .andExpect {
+                    status { isOk() }
+                    header { string(HttpHeaders.CONTENT_LENGTH, jpeg.size.toString()) }
+                    content { bytes(jpeg) }
+                }
+        }
     }
 
     private fun upload(

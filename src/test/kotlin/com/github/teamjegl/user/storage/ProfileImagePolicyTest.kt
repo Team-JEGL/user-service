@@ -29,7 +29,7 @@ class ProfileImagePolicyTest {
 
     @ParameterizedTest
     @EnumSource(ProfileImageFormat::class)
-    fun `validates structure and rejects spoofed truncated and trailing data`(format: ProfileImageFormat) {
+    fun `validates structure and applies the format specific tail rule`(format: ProfileImageFormat) {
         val (bytes, prefixSize) =
             when (format) {
                 ProfileImageFormat.PNG -> png to 8
@@ -39,7 +39,19 @@ class ProfileImagePolicyTest {
         assertThat(format.matches(bytes)).isTrue()
         assertThat(format.matches(bytes.copyOf(prefixSize) + "invalid".toByteArray())).isFalse()
         assertThat(format.matches(bytes.copyOf(bytes.size - 1))).isFalse()
-        assertThat(format.matches(bytes + "trailing".toByteArray())).isFalse()
+        val withTail = bytes + "trailing".toByteArray()
+        val expectedLength = if (format == ProfileImageFormat.JPEG) bytes.size else null
+        assertThat(format.validatedLength(withTail)).isEqualTo(expectedLength)
+    }
+
+    @Test
+    fun `accepts EXIF and progressive JPEG through the final EOI`() {
+        val exif = Base64.getDecoder().decode("/+EAIkV4aWYAAElJKgAIAAAAAQASAQMAAQAAAAEAAAAAAAAA")
+        val baseline = jpegFixture()
+        val withExif = baseline.copyOfRange(0, 2) + exif + baseline.copyOfRange(2, baseline.size)
+        val progressive = progressiveJpegFixture()
+        assertThat(ProfileImageFormat.JPEG.validatedLength(withExif)).isEqualTo(withExif.size)
+        assertThat(ProfileImageFormat.JPEG.validatedLength(progressive)).isEqualTo(progressive.size)
     }
 
     @Test

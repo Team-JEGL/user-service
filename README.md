@@ -91,6 +91,9 @@ IAM 정책은 compartment와 `target.bucket.name`으로 제한하고 객체 권�
 - `PUT /api/v1/profiles/me/image`는 사용자 JWT와 `user.profile:write`를 요구한다.
   요청 본문은 이미지 원본 바이트다. 서버는 본문으로 JPEG, PNG, WebP를 판별하며
   파일명과 요청 Content-Type을 사용하지 않는다. 최대 크기는 5 MiB (5,242,880바이트)다.
+  크기 상한은 잘라내기 전 원본 요청에 적용한다. JPEG는 구조 검증을 통과한 첫 이미지의
+  EOI까지 저장하고 조회 시 저장된 바이트만 반환한다. EOI 뒤에 들어 있는 모션 사진의 동영상,
+  HDR 보조 이미지 등 부가 정보는 사라진다. PNG와 WebP는 끝 경계 뒤 데이터가 있으면 거부한다.
   성공 시 204, 크기 초과 시 413, 형식 불일치 시 415, 프로필이 없으면 404를 반환한다.
 - `GET /api/v1/profiles/{userId}/image`는 사용자 JWT와 `user.profile:read`를 요구한다.
   성공 시 200과 이미지 바이트, 판별된 Content-Type, `Cache-Control: no-store` 및

@@ -7,7 +7,11 @@ paths:
     put:
       operationId: replaceOwnProfileImage
       summary: Replace the authenticated user's profile image
-      description: Requires user.profile:write. The server identifies the format from the body.
+      description: >-
+        Requires user.profile:write. The server identifies the format from the body.
+        JPEG is stored through the first structurally valid image's EOI marker.
+        Motion photo video, HDR auxiliary images, and other data after that marker are discarded.
+        PNG and WebP with trailing data are rejected.
       security:
         - userBearer: []
       requestBody:
@@ -17,7 +21,7 @@ paths:
             schema:
               type: string
               format: binary
-            description: Raw JPEG, PNG, or WebP, up to 5242880 bytes.
+            description: Raw JPEG, PNG, or WebP. The 5242880-byte limit applies before trimming.
       responses:
         "204":
           description: Image stored and profile updated
@@ -50,7 +54,7 @@ paths:
             pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
       responses:
         "200":
-          description: Image served with the detected media type
+          description: Stored image bytes served with the detected media type
           headers:
             Cache-Control:
               schema:

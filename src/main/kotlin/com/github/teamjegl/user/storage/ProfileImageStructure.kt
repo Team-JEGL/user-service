@@ -45,32 +45,32 @@ internal object PngStructure {
 
 @Suppress("MagicNumber", "ReturnCount") // Marker values and offsets are defined by JPEG.
 internal object JpegStructure {
-    fun matches(bytes: ByteArray): Boolean {
+    fun endOffset(bytes: ByteArray): Int? {
         var offset = 2
         var frame = false
         var scan = false
         while (offset < bytes.size) {
             val markerOffset = jpegMarkerOffset(bytes, offset)
-            if (markerOffset == bytes.size) return false
+            if (markerOffset == bytes.size) return null
             val marker = octet(bytes, markerOffset)
             offset = markerOffset + 1
-            if (marker == 0xd9) return frame && scan && offset == bytes.size
-            val length = jpegSegmentSize(bytes, offset, marker) ?: return false
+            if (marker == 0xd9) return offset.takeIf { frame && scan }
+            val length = jpegSegmentSize(bytes, offset, marker) ?: return null
             when (marker) {
                 in jpegFrameMarkers -> {
-                    if (!jpegFrame(bytes, offset, length)) return false
+                    if (!jpegFrame(bytes, offset, length)) return null
                     frame = true
                 }
 
                 0xda -> {
-                    if (!frame || !jpegScan(bytes, offset, length)) return false
+                    if (!frame || !jpegScan(bytes, offset, length)) return null
                     scan = true
                 }
             }
             offset += length
             if (marker == 0xda) offset = nextJpegMarker(bytes, offset)
         }
-        return false
+        return null
     }
 
     private fun jpegMarkerOffset(

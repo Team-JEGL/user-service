@@ -10,13 +10,15 @@ enum class ProfileImageFormat(
     WEBP("image/webp", "RIFF".toByteArray()),
     ;
 
-    internal fun matches(bytes: ByteArray): Boolean {
+    internal fun matches(bytes: ByteArray): Boolean = validatedLength(bytes) == bytes.size
+
+    internal fun validatedLength(bytes: ByteArray): Int? {
         val hasSignature = bytes.size >= signature.size
-        if (!hasSignature || !signature.indices.all { bytes[it] == signature[it] }) return false
+        if (!hasSignature || !signature.indices.all { bytes[it] == signature[it] }) return null
         return when (this) {
-            PNG -> PngStructure.matches(bytes)
-            JPEG -> JpegStructure.matches(bytes)
-            WEBP -> WebpStructure.matches(bytes)
+            PNG -> bytes.size.takeIf { PngStructure.matches(bytes) }
+            JPEG -> JpegStructure.endOffset(bytes)
+            WEBP -> bytes.size.takeIf { WebpStructure.matches(bytes) }
         }
     }
 }

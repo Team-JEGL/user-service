@@ -19,13 +19,16 @@ class ProfileImages(
         userId: UUID,
         bytes: ByteArray,
     ) {
-        val format =
-            ProfileImageFormat.entries.firstOrNull { it.matches(bytes) }
+        val (format, length) =
+            ProfileImageFormat.entries.firstNotNullOfOrNull { format ->
+                format.validatedLength(bytes)?.let { format to it }
+            }
                 ?: throw ProfileProblem(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "PROFILE_IMAGE_UNSUPPORTED_FORMAT")
+        val image = if (length == bytes.size) bytes else bytes.copyOf(length)
         withStorage {
             profiles.get(userId)
             val imageId = newImageId()
-            storage.upload(ProfileImageId(userId.toString(), imageId.toString()), format, bytes)
+            storage.upload(ProfileImageId(userId.toString(), imageId.toString()), format, image)
             profiles.setImage(userId, imageId)
         }
     }

@@ -2,6 +2,9 @@ spring:
   application:
     name: user-service
   mvc:
+    formcontent:
+      filter:
+        enabled: false
     problemdetails:
       enabled: true
   kafka:
@@ -22,6 +25,6 @@ storage:
     bucket: ${PROFILE_IMAGES_BUCKET}
     access-key: ${PROFILE_IMAGES_ACCESS_KEY}
     secret-key: ${PROFILE_IMAGES_SECRET_KEY}
-    max-bytes: ${PROFILE_IMAGES_MAX_BYTES}
-    formats: ${PROFILE_IMAGES_FORMATS}
+    max-bytes: 5242880
+    formats: JPEG,PNG,WEBP
     presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}

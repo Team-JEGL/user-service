@@ -31,8 +31,9 @@ data class Profile(
     val createdAt: Instant,
     val updatedAt: Instant,
     @get:JsonIgnore val revision: Long,
+    @get:JsonIgnore val imageId: UUID? = null,
 ) {
-    val imageUrl: String? get() = null
+    val imageUrl: String? get() = imageId?.let { PROFILE_IMAGE.replace("{userId}", userId.toString()) }
     val representativeBadgeId: UUID? get() = null
     val badgeCount: Int get() = 0
     val challengeCompletionCount: Int get() = 0
@@ -113,6 +114,23 @@ class Profiles(
         return get(userId)
     }
 
+    fun setImage(
+        userId: UUID,
+        imageId: UUID,
+    ) {
+        val updated =
+            jdbc
+                .sql(
+                    """
+                    update profile set image_id = :imageId, revision = revision + 1, updated_at = clock_timestamp()
+                    where user_id = :userId
+                    """.trimIndent(),
+                ).param("userId", userId)
+                .param("imageId", imageId)
+                .update()
+        if (updated == 0) throw ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND")
+    }
+
     private fun load(
         userId: UUID,
         lock: String,
@@ -130,6 +148,7 @@ class Profiles(
                     row.getObject("created_at", OffsetDateTime::class.java).toInstant(),
                     row.getObject("updated_at", OffsetDateTime::class.java).toInstant(),
                     row.getLong("revision"),
+                    row.getObject("image_id", UUID::class.java),
                 )
             }.optional()
             .orElseThrow { ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND") }

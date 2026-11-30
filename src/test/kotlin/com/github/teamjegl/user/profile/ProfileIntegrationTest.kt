@@ -1,6 +1,11 @@
 package com.github.teamjegl.user.profile
 
+import com.github.teamjegl.user.storage.ProfileImageId
+import com.github.teamjegl.user.storage.ProfileImageStorage
+import com.github.teamjegl.user.storage.S3ProfileImageStorageTest
 import com.github.teamjegl.user.storage.UserServiceApplication
+import com.github.teamjegl.user.storage.jpegFixture
+import com.github.teamjegl.user.storage.progressiveJpegFixture
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
@@ -11,6 +16,7 @@ import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.context.ApplicationContext
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -23,12 +29,15 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.patch
+import org.springframework.test.web.servlet.put
+import org.springframework.web.filter.FormContentFilter
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.postgresql.PostgreSQLContainer
 import tools.jackson.databind.json.JsonMapper
 import java.time.Duration
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -44,13 +53,7 @@ import java.util.concurrent.TimeUnit
         "user.profile.dead-letter-topic=auth.account.events.test-dlt",
         "user.profile.retry-interval=PT1M",
         "user.profile.retry-attempts=2",
-        "storage.profile-images.endpoint=https://images.invalid",
         "storage.profile-images.region=us-east-1",
-        "storage.profile-images.bucket=test-images",
-        "storage.profile-images.access-key=test-access",
-        "storage.profile-images.secret-key=test-secret",
-        "storage.profile-images.max-bytes=1024",
-        "storage.profile-images.formats=PNG",
         "storage.profile-images.presign-ttl=PT1M",
     ],
 )
@@ -71,6 +74,9 @@ class ProfileIntegrationTest {
 
     @Autowired
     private lateinit var mvc: MockMvc
+
+    @Autowired
+    private lateinit var context: ApplicationContext
 
     @MockitoBean
     private lateinit var decoder: JwtDecoder
@@ -274,6 +280,136 @@ class ProfileIntegrationTest {
         }
     }
 
+    @Test
+    fun `authenticated image upload and replacement use private SeaweedFS storage`() {
+        val owner = "01a22161-fe80-7000-8000-00000000a041"
+        val viewer = "01a22161-fe80-7000-8000-00000000a042"
+        profiles.create(UUID.randomUUID(), UUID.fromString(owner))
+        stubToken("image-owner", owner, "user.profile:write user.profile:read")
+        stubToken("image-viewer", viewer, "user.profile:read")
+        val uploadPath = "$MY_PROFILE/image"
+        val imagePath = "/api/v1/profiles/$owner/image"
+        val png = Base64.getDecoder().decode(S3ProfileImageStorageTest.PNG)
+        val webp = Base64.getDecoder().decode("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuU")
+
+        mvc.get(imagePath).andExpect { status { isUnauthorized() } }
+        mvc
+            .get(imagePath) { header(HttpHeaders.AUTHORIZATION, "Bearer image-viewer") }
+            .andExpect { status { isNotFound() } }
+        upload(imagePath, "image-owner", png).andExpect { status { isForbidden() } }
+        upload(uploadPath, "image-viewer", png).andExpect { status { isForbidden() } }
+        upload(uploadPath, "image-owner", ByteArray(5 * 1024 * 1024 + 1))
+            .andExpect { status { isContentTooLarge() } }
+        upload(uploadPath, "image-owner", "<svg/>".toByteArray())
+            .andExpect { status { isUnsupportedMediaType() } }
+        upload(uploadPath, "image-owner", png).andExpect { status { isNoContent() } }
+        verifyImage(imagePath, png, "image/png")
+        val ownerId = UUID.fromString(owner)
+        val firstId = requireNotNull(profiles.get(ownerId).imageId)
+        upload(uploadPath, "image-owner", webp).andExpect { status { isNoContent() } }
+        verifyImage(imagePath, webp, "image/webp")
+        val replacementId = requireNotNull(profiles.get(ownerId).imageId)
+        assertThat(replacementId).isNotEqualTo(firstId)
+        profiles.setImage(ownerId, UUID.fromString("01a22161-fe80-7000-8000-00000000ffff"))
+        mvc
+            .get(imagePath) { header(HttpHeaders.AUTHORIZATION, "Bearer image-viewer") }
+            .andExpect {
+                status { isServiceUnavailable() }
+                jsonPath("$.code") { value("PROFILE_IMAGE_UNAVAILABLE") }
+            }
+        profiles.setImage(ownerId, firstId)
+        verifyImage(imagePath, png, "image/png")
+        profiles.setImage(ownerId, replacementId)
+
+        mvc
+            .get(MY_PROFILE) { header(HttpHeaders.AUTHORIZATION, "Bearer image-owner") }
+            .andExpect { jsonPath("$.imageUrl") { value(imagePath) } }
+    }
+
+    @Test
+    fun `oversized form PUT is subject to authentication and the upload limit`() {
+        assertThat(context.getBeansOfType(FormContentFilter::class.java)).isEmpty()
+        val owner = "01a22161-fe80-7000-8000-00000000a043"
+        stubToken("form-image-owner", owner, "user.profile:write")
+        val payload = "image=" + "x".repeat(PROFILE_IMAGE_MAX_BYTES)
+        val path = "$MY_PROFILE/image"
+
+        mvc
+            .put(path) {
+                contentType = MediaType.APPLICATION_FORM_URLENCODED
+                content = payload
+            }.andExpect { status { isUnauthorized() } }
+        mvc
+            .put(path) {
+                header(HttpHeaders.AUTHORIZATION, "Bearer form-image-owner")
+                contentType = MediaType.APPLICATION_FORM_URLENCODED
+                content = payload
+            }.andExpect {
+                status { isContentTooLarge() }
+                jsonPath("$.code") { value("PROFILE_IMAGE_TOO_LARGE") }
+            }
+    }
+
+    @Test
+    fun `JPEG upload stores and serves only the first image while limiting the original body`() {
+        val owner = "01a22161-fe80-7000-8000-00000000a044"
+        val ownerId = UUID.fromString(owner)
+        val token = "jpeg-owner"
+        val jpeg = jpegFixture()
+        profiles.create(UUID.randomUUID(), ownerId)
+        stubToken(token, owner, "user.profile:write user.profile:read")
+
+        upload(MY_PROFILE_IMAGE, token, jpeg.copyOf(PROFILE_IMAGE_MAX_BYTES + 1))
+            .andExpect { status { isContentTooLarge() } }
+        upload(MY_PROFILE_IMAGE, token, jpeg.copyOf(jpeg.size - 2))
+            .andExpect { status { isUnsupportedMediaType() } }
+
+        val storage = context.getBean(ProfileImageStorage::class.java)
+        for (tail in listOf("<html>metadata</html>".toByteArray(), progressiveJpegFixture())) {
+            upload(MY_PROFILE_IMAGE, token, jpeg + tail).andExpect { status { isNoContent() } }
+            val imageId = requireNotNull(profiles.get(ownerId).imageId)
+            val stored = requireNotNull(storage.read(ProfileImageId(owner, imageId.toString())))
+            assertThat(stored.bytes).isEqualTo(jpeg)
+            mvc
+                .get("/api/v1/profiles/$owner/image") { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }
+                .andExpect {
+                    status { isOk() }
+                    header { string(HttpHeaders.CONTENT_LENGTH, jpeg.size.toString()) }
+                    content { bytes(jpeg) }
+                }
+        }
+    }
+
+    private fun upload(
+        path: String,
+        token: String,
+        bytes: ByteArray,
+    ) = mvc.put(path) {
+        header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+        contentType = MediaType.IMAGE_JPEG
+        content = bytes
+    }
+
+    private fun verifyImage(
+        path: String,
+        bytes: ByteArray,
+        mediaType: String,
+    ) {
+        mvc
+            .get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer image-viewer") }
+            .andExpect {
+                status { isOk() }
+                content {
+                    contentType(mediaType)
+                    bytes(bytes)
+                }
+                header {
+                    string(HttpHeaders.CACHE_CONTROL, "no-store")
+                    string("X-Content-Type-Options", "nosniff")
+                }
+            }
+    }
+
     private fun getPreferences(
         token: String,
         account: String,
@@ -334,9 +470,14 @@ class ProfileIntegrationTest {
         @JvmStatic
         val postgres = PostgreSQLContainer("postgres:17-alpine")
 
+        @Container
+        @JvmStatic
+        val seaweed = S3ProfileImageStorageTest.newSeaweed()
+
         @DynamicPropertySource
         @JvmStatic
         fun database(properties: DynamicPropertyRegistry) {
+            S3ProfileImageStorageTest.registerStorage(seaweed, properties)
             properties.add("spring.kafka.bootstrap-servers", broker::getBootstrapServers)
             properties.add("spring.datasource.url", postgres::getJdbcUrl)
             properties.add("spring.datasource.username", postgres::getUsername)

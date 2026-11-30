@@ -41,9 +41,8 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 호출자는 인증 및 이미지 소유권을 검증한 뒤 포트를 호출하고, 발급된 URL 대신 객체 식별자를 보관한다.
 서명 URL은 만료까지 사용할 수 있는 비밀 값이므로 로그에 남기지 않는다.
 
-업로드는 바이트 크기, 설정된 형식 허용 목록, 파일 시그니처를 검사한다. 지원 가능한 형식은
-`PNG`와 `JPEG`다. 시그니처 검사는 이미지 전체 디코딩을 대신할 수 없다.
-운영 크기 제한, 허용 형식, URL 수명, 공개 범위 및 이미지 정규화 정책은 확정 후 적용한다.
+업로드는 최대 5 MiB와 JPEG, PNG, WebP 파일 구조를 검사한다.
+검사는 이미지의 구조와 파일 끝 경계를 확인한다. 이미지 디코딩, 픽셀 수 제한, 정규화는 후속 검토 사항이다.
 
 ## 설정
 
@@ -54,8 +53,6 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 | `PROFILE_IMAGES_BUCKET` | user-service 전용 프라이빗 버킷 |
 | `PROFILE_IMAGES_ACCESS_KEY` | 전용 서비스 계정의 접근 키. 비밀 관리 시스템에서 주입한다. |
 | `PROFILE_IMAGES_SECRET_KEY` | 전용 서비스 계정의 비밀 키. 비밀 관리 시스템에서 주입한다. |
-| `PROFILE_IMAGES_MAX_BYTES` | 허용 파일의 최대 바이트 수. 양의 정수 |
-| `PROFILE_IMAGES_FORMATS` | 쉼표로 구분한 허용 형식. 예시는 `PNG,JPEG` |
 | `PROFILE_IMAGES_PRESIGN_TTL` | GET 서명 URL 수명. 형식 예시는 `1m`. 기술 범위는 1초~7일 |
 
 ## 로컬과 CI
@@ -86,3 +83,22 @@ IAM 정책은 compartment와 `target.bucket.name`으로 제한하고 객체 권�
 - 실제 OCI 환경에서는 익명 및 다른 버킷 접근 거부, 객체 CRUD, 서명 GET을 승인된 환경에서 검증한다.
 
 [OCI S3 호환 API](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm)
+
+## 프로필 이미지 API 계약
+
+[OpenAPI 명세](docs/profile-images.openapi.yaml)
+
+- `PUT /api/v1/profiles/me/image`는 사용자 JWT와 `user.profile:write`를 요구한다.
+  요청 본문은 이미지 원본 바이트다. 서버는 본문으로 JPEG, PNG, WebP를 판별하며
+  파일명과 요청 Content-Type을 사용하지 않는다. 최대 크기는 5 MiB (5,242,880바이트)다.
+  크기 상한은 잘라내기 전 원본 요청에 적용한다. JPEG는 구조 검증을 통과한 첫 이미지의
+  EOI까지 저장하고 조회 시 저장된 바이트만 반환한다. EOI 뒤에 들어 있는 모션 사진의 동영상,
+  HDR 보조 이미지 등 부가 정보는 사라진다. PNG와 WebP는 끝 경계 뒤 데이터가 있으면 거부한다.
+  성공 시 204, 크기 초과 시 413, 형식 불일치 시 415, 프로필이 없으면 404를 반환한다.
+- `GET /api/v1/profiles/{userId}/image`는 사용자 JWT와 `user.profile:read`를 요구한다.
+  성공 시 200과 이미지 바이트, 판별된 Content-Type, `Cache-Control: no-store` 및
+  `X-Content-Type-Options: nosniff`를 반환한다. 등록 이미지가 없으면 404를 반환한다.
+  자기 프로필의 `imageUrl`은 등록된 이미지의 상대 경로다.
+- 저장소 오류 또는 DB가 참조하는 객체를 읽을 수 없으면 503을 반환한다.
+  새 객체의 저장이 완료된 뒤 DB 포인터를 갱신한다. 저장에 실패하면 기존 포인터가 유지된다.
+  DB 갱신 실패나 교체로 참조되지 않는 객체의 정리 및 보존 정책은 후속 작업이다.

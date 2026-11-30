@@ -7,7 +7,6 @@ import org.springframework.dao.DataAccessException
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
 import software.amazon.awssdk.core.exception.SdkException
-import java.time.Instant
 import java.util.UUID
 
 @Service
@@ -27,7 +26,7 @@ class ProfileImages(
         val image = if (length == bytes.size) bytes else bytes.copyOf(length)
         withStorage {
             profiles.get(userId)
-            val imageId = newImageId()
+            val imageId = newProfileId()
             storage.upload(ProfileImageId(userId.toString(), imageId.toString()), format, image)
             profiles.setImage(userId, imageId)
         }
@@ -58,19 +57,6 @@ class ProfileImages(
             HttpStatus.SERVICE_UNAVAILABLE,
             "PROFILE_IMAGE_UNAVAILABLE",
         )
-
-    private fun newImageId(): UUID {
-        val random = UUID.randomUUID()
-        val timestamp = Instant.now().toEpochMilli() shl TIMESTAMP_SHIFT
-        val mostSignificantBits = timestamp or VERSION_SEVEN or (random.mostSignificantBits and RANDOM_MASK)
-        return UUID(mostSignificantBits, random.leastSignificantBits)
-    }
-
-    private companion object {
-        const val TIMESTAMP_SHIFT = 16
-        const val VERSION_SEVEN = 0x7000L
-        const val RANDOM_MASK = 0x0fffL
-    }
 }
 
 class ProfileImage(

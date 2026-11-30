@@ -39,7 +39,8 @@ class ActivationConsumer(
             "Invalid activation timestamp"
         }
         validate(data.path("activationReason").isString) { "Missing activation reason" }
-        profiles.create(UUID.fromString(id), UUID.fromString(account))
+        val correlationId = event.path("correlationid").asString("").takeIf(uuid7::matches)
+        profiles.create(UUID.fromString(id), UUID.fromString(account), correlationId)
     }
 
     private fun parseEvent(body: String): JsonNode =

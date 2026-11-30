@@ -11,8 +11,7 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 `GET /api/v1/profiles/me`와 `PATCH /api/v1/profiles/me`는 각각
 `user.profile:read`, `user.profile:write`를 요구한다. PATCH는
 `application/merge-patch+json`과 선택적 `If-Match`를 받는다. 배지 소유권 조회
-모델이 도입되기 전에는 대표 배지 지정 요청에 409를 반환한다. 프로필 생성 이벤트
-발행과 타 서비스의 조회 모델 연동은 후속 작업이다. 토큰 즉시 폐기 검증 전에는
+모델이 도입되기 전에는 대표 배지 지정 요청에 409를 반환한다. 토큰 즉시 폐기 검증 전에는
 이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
 
 내 설정은 GET 응답의 `preferences.locale`과 `preferences.timeZone`에서 조회한다.
@@ -33,6 +32,26 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 | `USER_PROFILE_INITIAL_LEVEL` | 승인된 초기 레벨 |
 | `USER_PROFILE_DEAD_LETTER_TOPIC` | 복구 불가 메시지의 별도 Kafka 토픽 |
 | `USER_PROFILE_RETRY_INTERVAL`, `USER_PROFILE_RETRY_ATTEMPTS` | 재시도 간격과 횟수 |
+
+## 프로필 이벤트와 성장 조회 모델
+
+프로필 생성, 실제 PATCH 변경, 이미지 교체는 프로필 쓰기와 같은 트랜잭션에
+Outbox 레코드를 기록한다. Relay는 사용자 UUID를 Kafka 키로 사용해
+`user.profile.events`에 발행한다. 중복 전송 시 이벤트 ID는 동일하다.
+
+`user.profile.created.v1`과 `user.profile.updated.v1`은 CloudEvents 봉투와
+`data.userId`, 그리고 각각 `data.createdAt`, `data.updatedAt`을 제공한다.
+T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로케일 필드는
+공통 계약 초안에서 정리가 필요하다.
+
+`growth`는 `reward.experience.events`와 `reward.level.events`에서 받은 누적 XP와
+레벨의 각 최댓값을 반영한다. 이벤트 ID, 성장 상태, 프로필 조회값은 같은 트랜잭션에서
+갱신된다. 프로필 생성보다 먼저 도착한 이벤트도 이후 생성 시 반영된다.
+소비 불가 메시지는 각 토픽의 `.user-service.dlt`로 전달한다.
+
+과거 지급 이벤트의 소급 발행은 없다. 이후 도착하는 누적 XP 스냅샷으로 XP가
+동기화되지만 레벨 상승 이벤트가 도착하기 전에는 기존 프로필 레벨 또는 설정된
+초기 레벨이 표시된다.
 
 ## 저장소 포트
 

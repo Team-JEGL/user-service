@@ -22,11 +22,18 @@ class ProfileKafka {
         require(deadLetterTopic.isNotBlank() && deadLetterTopic != "auth.account.events")
         require(!retryInterval.isNegative && retryAttempts in 0 until FixedBackOff.UNLIMITED_ATTEMPTS)
         val recoverer =
-            DeadLetterPublishingRecoverer(kafka) { _, _ -> TopicPartition(deadLetterTopic, -1) }.apply {
+            DeadLetterPublishingRecoverer(kafka) { record, _ ->
+                val topic =
+                    when (record.topic()) {
+                        EXPERIENCE_TOPIC, LEVEL_TOPIC -> "${record.topic()}.user-service.dlt"
+                        else -> deadLetterTopic
+                    }
+                TopicPartition(topic, -1)
+            }.apply {
                 setFailIfSendResultIsError(true)
             }
         return DefaultErrorHandler(recoverer, FixedBackOff(retryInterval.toMillis(), retryAttempts)).apply {
-            addNotRetryableExceptions(InvalidActivationEvent::class.java)
+            addNotRetryableExceptions(InvalidActivationEvent::class.java, InvalidRewardEvent::class.java)
         }
     }
 }

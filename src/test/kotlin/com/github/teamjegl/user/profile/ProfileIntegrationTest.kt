@@ -7,6 +7,7 @@ import com.github.teamjegl.user.storage.UserServiceApplication
 import com.github.teamjegl.user.storage.jpegFixture
 import com.github.teamjegl.user.storage.progressiveJpegFixture
 import org.apache.kafka.clients.consumer.ConsumerConfig
+import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
@@ -188,6 +189,126 @@ class ProfileIntegrationTest {
         assertThat(inboxCount(event)).isZero()
     }
 
+    @Test
+    fun `profile lifecycle publishes only identifiers and timestamps`() {
+        val account = "01a22161-fe80-7000-8000-00000000a040"
+        val event = "01a22161-fe80-7000-8000-00000000ee40"
+        val id = UUID.fromString(account)
+        val config =
+            mapOf(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG to broker.bootstrapServers,
+                ConsumerConfig.GROUP_ID_CONFIG to "profile-outbox-test",
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG to "earliest",
+            )
+        KafkaConsumer(config, StringDeserializer(), StringDeserializer()).use { consumer ->
+            consumer.subscribe(listOf("user.profile.events"))
+            send(account, activation(account, event))
+            await().atMost(Duration.ofSeconds(30)).until { hasProfile(account) }
+            val patch = json.readTree("""{"nickname":"private-name","bio":"private-bio"}""")
+            profiles.patch(id, null, patch)
+            profiles.patch(id, null, patch)
+            val records = mutableListOf<ConsumerRecord<String, String>>()
+            await().atMost(Duration.ofSeconds(30)).until {
+                records.addAll(consumer.poll(Duration.ofMillis(500)).filter { it.key() == account })
+                records.size >= 2
+            }
+            assertThat(records.map { json.readTree(it.value()).path("type").asString() })
+                .containsExactly("user.profile.created.v1", "user.profile.updated.v1")
+            records.forEach { record ->
+                val envelope = json.readTree(record.value())
+                val type = envelope.path("type").asString()
+                assertThat(envelope.path("source").asString()).isEqualTo("/user-service")
+                assertThat(envelope.path("subject").asString()).isEqualTo("profile/$account")
+                assertThat(envelope.path("dataschema").asString())
+                    .isEqualTo("urn:team-jegl:contracts:user-service:event:$type")
+                assertThat(envelope.path("partitionkey").asString()).isEqualTo(account)
+                assertThat(envelope.path("id").asString()).matches(uuid7.pattern)
+                assertThat(envelope.path("correlationid").asString()).isNotBlank()
+                val timestamp = if (type.endsWith("created.v1")) "createdAt" else "updatedAt"
+                assertThat(envelope.path("data").propertyNames()).containsExactlyInAnyOrder("userId", timestamp)
+                assertThat(envelope.path("data").path("userId").asString()).isEqualTo(account)
+            }
+            assertThat(json.readTree(records.first().value()).path("causationid").asString()).isEqualTo(event)
+            assertThat(
+                jdbc
+                    .sql("select count(*) from profile_outbox where partition_key = :key")
+                    .param("key", account)
+                    .query(Int::class.java)
+                    .single(),
+            ).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `reward snapshots survive early arrival replays and reversed ordering`() {
+        val account = "01a22161-fe80-7000-8000-00000000a045"
+        val id = UUID.fromString(account)
+        val consumer = context.getBean(RewardGrowthConsumer::class.java)
+        val newer = rewardSnapshot(account, "01a22161-fe80-7000-8000-00000000ee41", 310, null)
+        val level = rewardSnapshot(account, "01a22161-fe80-7000-8000-00000000ee42", 110, 2)
+        kafka.send(EXPERIENCE_TOPIC, account, newer).get(10, TimeUnit.SECONDS)
+        await().atMost(Duration.ofSeconds(30)).untilAsserted {
+            assertThat(rewardInboxCount(newer)).isEqualTo(1)
+        }
+        kafka.send(LEVEL_TOPIC, account, level).get(10, TimeUnit.SECONDS)
+        await().atMost(Duration.ofSeconds(30)).untilAsserted {
+            assertThat(rewardInboxCount(level)).isEqualTo(1)
+        }
+        assertThat(hasProfile(account)).isFalse()
+        profiles.create(UUID.randomUUID(), id)
+        val initial = profiles.get(id)
+        assertThat(initial.growth).isEqualTo(Growth(2, 310))
+
+        consumer.receive("reward.level.events", account, level)
+        consumer.receive("reward.experience.events", account, newer)
+        consumer.receive(
+            "reward.level.events",
+            account,
+            rewardSnapshot(account, "01a22161-fe80-7000-8000-00000000ee43", 10, 1),
+        )
+        assertThat(profiles.get(id).etag()).isEqualTo(initial.etag())
+        assertThat(profiles.get(id).growth).isEqualTo(initial.growth)
+        assertThat(rewardInboxCount(newer, level)).isEqualTo(2)
+    }
+
+    private fun rewardInboxCount(vararg bodies: String): Int =
+        jdbc
+            .sql("select count(*) from profile_reward_inbox where event_id in (:ids)")
+            .param("ids", bodies.map { UUID.fromString(json.readTree(it).path("id").asString()) })
+            .query(Int::class.java)
+            .single()
+
+    private fun rewardSnapshot(
+        account: String,
+        id: String,
+        experience: Long,
+        level: Int?,
+    ): String {
+        val type = if (level == null) "reward.experience.granted.v1" else "reward.level.increased.v1"
+        val subject = if (level == null) "experience-account" else "user-level"
+        val time = "2026-11-28T10:00:02Z"
+        val ledger = "01a22161-fe80-7000-8000-00000000e001"
+        val details =
+            if (level == null) {
+                """
+                "amount":10,"ledgerEntryId":"$ledger","grantedAt":"$time",
+                "source":{"type":"CHALLENGE_COMPLETION","id":"$ledger"}
+                """.trimIndent()
+            } else {
+                """
+                "newLevel":$level,"previousLevel":${level - 1},"levelPolicyVersion":1,
+                "triggeringLedgerEntryId":"$ledger","increasedAt":"$time"
+                """.trimIndent()
+            }
+        return """
+            {"specversion":"1.0","id":"$id","type":"$type","source":"/reward-service",
+             "subject":"$subject/$account","time":"$time","datacontenttype":"application/json",
+             "dataschema":"urn:team-jegl:contracts:reward-service:event:$type","partitionkey":"$account",
+             "correlationid":"$ledger","causationid":"$ledger",
+             "data":{"userId":"$account","totalExperience":$experience,$details}}
+            """.trimIndent()
+    }
+
     private fun hasProfile(account: String): Boolean =
         jdbc
             .sql("select exists (select 1 from profile where user_id = :id)")
@@ -310,6 +431,7 @@ class ProfileIntegrationTest {
         verifyImage(imagePath, webp, "image/webp")
         val replacementId = requireNotNull(profiles.get(ownerId).imageId)
         assertThat(replacementId).isNotEqualTo(firstId)
+        verifyImageOutbox(owner, profiles.get(ownerId))
         profiles.setImage(ownerId, UUID.fromString("01a22161-fe80-7000-8000-00000000ffff"))
         mvc
             .get(imagePath) { header(HttpHeaders.AUTHORIZATION, "Bearer image-viewer") }
@@ -378,6 +500,25 @@ class ProfileIntegrationTest {
                     content { bytes(jpeg) }
                 }
         }
+    }
+
+    private fun verifyImageOutbox(
+        owner: String,
+        profile: Profile,
+    ) {
+        val events =
+            jdbc
+                .sql("select payload from profile_outbox where partition_key = :key order by sequence_number")
+                .param("key", owner)
+                .query(String::class.java)
+                .list()
+                .map(json::readTree)
+        assertThat(events.map { it.path("type").asString() })
+            .containsExactly("user.profile.created.v1", "user.profile.updated.v1", "user.profile.updated.v1")
+        val data = events.last().path("data")
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("userId", "updatedAt")
+        assertThat(data.path("userId").asString()).isEqualTo(owner)
+        assertThat(data.path("updatedAt").asString()).isEqualTo(profile.updatedAt.toString())
     }
 
     private fun upload(

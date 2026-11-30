@@ -241,7 +241,7 @@ class ProfileIntegrationTest {
 
     @Test
     fun `reward snapshots survive early arrival replays and reversed ordering`() {
-        val account = "01a22161-fe80-7000-8000-00000000a041"
+        val account = "01a22161-fe80-7000-8000-00000000a045"
         val id = UUID.fromString(account)
         val consumer = context.getBean(RewardGrowthConsumer::class.java)
         val newer = rewardSnapshot(account, "01a22161-fe80-7000-8000-00000000ee41", 310, null)
@@ -431,6 +431,7 @@ class ProfileIntegrationTest {
         verifyImage(imagePath, webp, "image/webp")
         val replacementId = requireNotNull(profiles.get(ownerId).imageId)
         assertThat(replacementId).isNotEqualTo(firstId)
+        verifyImageOutbox(owner, profiles.get(ownerId))
         profiles.setImage(ownerId, UUID.fromString("01a22161-fe80-7000-8000-00000000ffff"))
         mvc
             .get(imagePath) { header(HttpHeaders.AUTHORIZATION, "Bearer image-viewer") }
@@ -499,6 +500,25 @@ class ProfileIntegrationTest {
                     content { bytes(jpeg) }
                 }
         }
+    }
+
+    private fun verifyImageOutbox(
+        owner: String,
+        profile: Profile,
+    ) {
+        val events =
+            jdbc
+                .sql("select payload from profile_outbox where partition_key = :key order by sequence_number")
+                .param("key", owner)
+                .query(String::class.java)
+                .list()
+                .map(json::readTree)
+        assertThat(events.map { it.path("type").asString() })
+            .containsExactly("user.profile.created.v1", "user.profile.updated.v1", "user.profile.updated.v1")
+        val data = events.last().path("data")
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("userId", "updatedAt")
+        assertThat(data.path("userId").asString()).isEqualTo(owner)
+        assertThat(data.path("updatedAt").asString()).isEqualTo(profile.updatedAt.toString())
     }
 
     private fun upload(

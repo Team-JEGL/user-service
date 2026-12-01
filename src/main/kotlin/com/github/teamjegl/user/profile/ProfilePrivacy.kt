@@ -33,12 +33,15 @@ data class ProfileSearchPage(
     val hasNext: Boolean,
 )
 
-internal fun Profile.publicView(viewer: UUID): Map<String, Any?> =
+internal fun Profile.publicView(
+    viewer: UUID,
+    imageBaseUrl: String,
+): Map<String, Any?> =
     buildMap {
         val owner = userId == viewer
         put("userId", userId)
         if (visibility.nickname.visibleToOwnerOrPublic(owner)) put("nickname", nickname)
-        if (visibility.image.visibleToOwnerOrPublic(owner)) put("imageUrl", imageUrl)
+        if (visibility.image.visibleToOwnerOrPublic(owner)) put("imageUrl", imageUrl?.let { imageBaseUrl + it })
         if (visibility.bio.visibleToOwnerOrPublic(owner)) put("bio", bio)
         if (visibility.level.visibleToOwnerOrPublic(owner)) put("level", growth.level)
     }
@@ -50,7 +53,9 @@ internal object PrivacyPatch {
     ): ProfilePrivacy {
         val fields = body.get("fields")
         val searchable = body.get("searchable")
-        if (!body.isObject || body.isEmpty || body.propertyNames().any { it !in setOf("fields", "searchable") }) invalid()
+        if (!body.isObject || body.isEmpty || body.propertyNames().any { it !in setOf("fields", "searchable") }) {
+            invalid()
+        }
         if (searchable != null && !searchable.isBoolean) invalid("/searchable")
         return current.copy(
             fields = fields?.let { visibility(current.fields, it) } ?: current.fields,

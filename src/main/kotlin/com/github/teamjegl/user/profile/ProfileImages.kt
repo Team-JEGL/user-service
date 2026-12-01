@@ -32,11 +32,16 @@ class ProfileImages(
         }
     }
 
-    fun read(userId: UUID): ProfileImage =
+    fun read(
+        userId: UUID,
+        viewer: UUID,
+    ): ProfileImage =
         withStorage {
-            val id =
-                profiles.get(userId).imageId
-                    ?: throw ProfileProblem(HttpStatus.NOT_FOUND, "PROFILE_IMAGE_NOT_FOUND")
+            val profile = profiles.get(userId)
+            val id = profile.imageId
+            if (id == null || !profile.visibility.image.visibleToOwnerOrPublic(userId == viewer)) {
+                throw ProfileProblem(HttpStatus.NOT_FOUND, "PROFILE_IMAGE_NOT_FOUND")
+            }
             val stored = storage.read(ProfileImageId(userId.toString(), id.toString())) ?: unavailable()
             val format = ProfileImageFormat.entries.firstOrNull { it.matches(stored.bytes) } ?: unavailable()
             if (stored.bytes.size > PROFILE_IMAGE_MAX_BYTES || stored.contentType != format.contentType) unavailable()

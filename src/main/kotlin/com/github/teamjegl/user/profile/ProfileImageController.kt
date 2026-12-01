@@ -35,12 +35,13 @@ class ProfileImageController(
 
     @GetMapping(PROFILE_IMAGE)
     fun read(
+        @AuthenticationPrincipal jwt: Jwt,
         @PathVariable userId: String,
     ): ResponseEntity<ByteArray> {
         if (!uuid7.matches(userId)) {
             throw ProfileProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED")
         }
-        val image = images.read(UUID.fromString(userId))
+        val image = images.read(UUID.fromString(userId), UUID.fromString(jwt.subject))
         return ResponseEntity
             .ok()
             .contentType(MediaType.parseMediaType(image.format.contentType))

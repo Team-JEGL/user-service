@@ -7,11 +7,11 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.JsonNode
+import java.sql.ResultSet
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
-import java.sql.ResultSet
 import java.util.UUID
 
 data class Preferences(
@@ -199,7 +199,10 @@ class Profiles(
         return get(userId).also(outbox::updated)
     }
 
-    private fun requireMatch(ifMatch: String?, etag: String) {
+    private fun requireMatch(
+        ifMatch: String?,
+        etag: String,
+    ) {
         if (ifMatch != null && ifMatch.split(',').none { it.trim() in setOf("*", etag) }) {
             throw ProfileProblem(HttpStatus.PRECONDITION_FAILED, "PRECONDITION_FAILED")
         }
@@ -207,7 +210,12 @@ class Profiles(
 
     private fun checkNicknameCooldown(changedAt: Instant?) {
         val availableAt = changedAt?.plus(NICKNAME_COOLDOWN_DAYS, ChronoUnit.DAYS) ?: return
-        val now = jdbc.sql("select clock_timestamp()").query(OffsetDateTime::class.java).single().toInstant()
+        val now =
+            jdbc
+                .sql("select clock_timestamp()")
+                .query(OffsetDateTime::class.java)
+                .single()
+                .toInstant()
         if (now.isBefore(availableAt)) {
             throw ProfileProblem(
                 HttpStatus.CONFLICT,

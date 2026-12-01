@@ -60,6 +60,11 @@ class ProfileSecurity {
                 it.requestMatchers(HttpMethod.PATCH, MY_PROFILE).hasAuthority("SCOPE_$WRITE_SCOPE")
                 it.requestMatchers(HttpMethod.GET, PROFILE_IMAGE).hasAuthority("SCOPE_$READ_SCOPE")
                 it.requestMatchers(HttpMethod.PUT, MY_PROFILE_IMAGE).hasAuthority("SCOPE_$WRITE_SCOPE")
+                it.requestMatchers(HttpMethod.GET, MY_PRIVACY).hasAuthority("SCOPE_$PRIVACY_READ_SCOPE")
+                it.requestMatchers(HttpMethod.PATCH, MY_PRIVACY).hasAuthority("SCOPE_$PRIVACY_WRITE_SCOPE")
+                it
+                    .requestMatchers(HttpMethod.GET, PROFILE_COLLECTION, PUBLIC_PROFILE)
+                    .hasAuthority("SCOPE_$PUBLIC_READ_SCOPE")
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer { resource ->
                 resource.jwt { }
@@ -86,10 +91,30 @@ class ProfileSecurity {
     private fun requiredScope(request: HttpServletRequest): String? {
         val path = request.requestURI.removePrefix(request.contextPath)
         return when (request.method) {
-            "GET" -> READ_SCOPE.takeIf { path == MY_PROFILE || imagePath.matches(path) }
-            "PATCH" -> WRITE_SCOPE.takeIf { path == MY_PROFILE }
-            "PUT" -> WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE }
-            else -> null
+            "GET" -> {
+                when {
+                    path == MY_PROFILE || imagePath.matches(path) -> READ_SCOPE
+                    path == MY_PRIVACY -> PRIVACY_READ_SCOPE
+                    path == PROFILE_COLLECTION || publicProfilePath.matches(path) -> PUBLIC_READ_SCOPE
+                    else -> null
+                }
+            }
+
+            "PATCH" -> {
+                when (path) {
+                    MY_PROFILE -> WRITE_SCOPE
+                    MY_PRIVACY -> PRIVACY_WRITE_SCOPE
+                    else -> null
+                }
+            }
+
+            "PUT" -> {
+                WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE }
+            }
+
+            else -> {
+                null
+            }
         }
     }
 
@@ -116,6 +141,10 @@ class ProfileSecurity {
 }
 
 private val imagePath = Regex("/api/v1/profiles/[^/]+/image")
+private val publicProfilePath = Regex("/api/v1/profiles/[^/]+")
+private const val PUBLIC_READ_SCOPE = "user.profile.public:read"
+private const val PRIVACY_READ_SCOPE = "user.privacy:read"
+private const val PRIVACY_WRITE_SCOPE = "user.privacy:write"
 private const val READ_SCOPE = "user.profile:read"
 private const val WRITE_SCOPE = "user.profile:write"
 

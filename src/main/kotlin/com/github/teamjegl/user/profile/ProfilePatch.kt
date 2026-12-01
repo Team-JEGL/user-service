@@ -4,7 +4,6 @@ import org.springframework.http.HttpStatus
 import tools.jackson.databind.JsonNode
 
 internal object ProfilePatch {
-    private const val NICKNAME_LIMIT = 64
     private const val BIO_LIMIT = 1000
     private const val TIME_ZONE_LIMIT = 64
     private val fields = setOf("nickname", "bio", "preferences", "representativeBadgeId")
@@ -33,7 +32,8 @@ internal object ProfilePatch {
         )
     }
 
-    private fun nickname(node: JsonNode): String = text(node, NICKNAME_LIMIT).ifEmpty { invalid() }
+    private fun nickname(node: JsonNode): String =
+        node.asString("").takeIf { node.isString && nicknamePattern.matches(it) } ?: invalid("/nickname")
 
     private fun validateBadge(node: JsonNode) {
         if (node.isNull) return

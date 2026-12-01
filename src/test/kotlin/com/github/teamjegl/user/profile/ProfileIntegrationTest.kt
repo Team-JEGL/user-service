@@ -204,7 +204,7 @@ class ProfileIntegrationTest {
             consumer.subscribe(listOf("user.profile.events"))
             send(account, activation(account, event))
             await().atMost(Duration.ofSeconds(30)).until { hasProfile(account) }
-            val patch = json.readTree("""{"nickname":"private-name","bio":"private-bio"}""")
+            val patch = json.readTree("""{"nickname":"private_name","bio":"private-bio"}""")
             profiles.patch(id, null, patch)
             profiles.patch(id, null, patch)
             val records = mutableListOf<ConsumerRecord<String, String>>()
@@ -342,6 +342,54 @@ class ProfileIntegrationTest {
           "data":{"accountId":"$account","activationReason":"$reason","activatedAt":"2026-11-28T09:05:00Z"}
         }
         """.trimIndent()
+
+    @Test
+    fun `profile privacy applies to direct lookup search and images`() {
+        val account = "01a22161-fe80-7000-8000-00000000e101"
+        val viewer = "01a22161-fe80-7000-8000-00000000e102"
+        profiles.create(UUID.randomUUID(), UUID.fromString(account))
+        stubToken("privacy-owner", account, "user.privacy:read user.privacy:write user.profile:write user.profile.public:read")
+        stubToken("privacy-viewer", viewer, "user.profile.public:read user.profile:read")
+        patch("privacy-owner", "*", """{"nickname":"E1_테스트","bio":"hidden"}""").andExpect { status { isOk() } }
+        patch("privacy-owner", "*", """{"nickname":"E1_second"}""").andExpect {
+            status { isConflict() }
+            jsonPath("$.code") { value("USER_NICKNAME_CHANGE_TOO_SOON") }
+            jsonPath("$.nicknameChangeAvailableAt") { isString() }
+        }
+        val base = "/api/v1/profiles"
+        mvc.get("$base/$account").andExpect { status { isUnauthorized() } }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value("E1_테스트") }
+            jsonPath("$.bio") { value("hidden") }
+        }
+        mvc.patch("$base/me/privacy") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner")
+            contentType = MediaType.valueOf("application/merge-patch+json")
+            content = """{"fields":{"bio":"FOLLOWERS","image":"PRIVATE"},"searchable":false}"""
+        }.andExpect { status { isOk() } }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isOk() }
+            header { string(HttpHeaders.CACHE_CONTROL, "no-store") }
+            jsonPath("$.bio") { doesNotHaveJsonPath() }
+            jsonPath("$.imageUrl") { doesNotHaveJsonPath() }
+        }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner") }.andExpect {
+            status { isOk() }
+            jsonPath("$.bio") { value("hidden") }
+        }
+        mvc.get(base) {
+            header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer")
+            param("query", "E1_")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.items") { isEmpty() }
+        }
+        mvc.get("$base/$account/image") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isNotFound() }
+            jsonPath("$.code") { value("PROFILE_IMAGE_NOT_FOUND") }
+        }
+    }
 
     private fun verifyApi(account: String) {
         stubToken("reader", account, "user.profile:read")

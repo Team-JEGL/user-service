@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.bind.annotation.RestControllerAdvice
+import org.springframework.web.context.request.ServletWebRequest
 import org.springframework.web.context.request.WebRequest
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler
 import tools.jackson.databind.JsonNode
@@ -52,6 +53,7 @@ class ProfileController(
 class ProfileProblem(
     val status: HttpStatus,
     val code: String,
+    val extensions: Map<String, Any> = emptyMap(),
 ) : RuntimeException(code)
 
 @RestControllerAdvice
@@ -60,7 +62,10 @@ class ProfileErrors : ResponseEntityExceptionHandler() {
     fun profile(
         error: ProfileProblem,
         request: HttpServletRequest,
-    ): ProblemDetail = problem(error.status, error.code, request.requestURI)
+    ): ProblemDetail =
+        problem(error.status, error.code, request.requestURI).apply {
+            error.extensions.forEach(::setProperty)
+        }
 
     override fun createResponseEntity(
         body: Any?,
@@ -70,7 +75,8 @@ class ProfileErrors : ResponseEntityExceptionHandler() {
     ): ResponseEntity<Any> {
         val status = HttpStatus.valueOf(statusCode.value())
         val code = if (status.is5xxServerError) "INTERNAL_ERROR" else "VALIDATION_FAILED"
-        return super.createResponseEntity(problem(status, code, MY_PROFILE), headers, status, request)
+        val path = (request as ServletWebRequest).request.requestURI
+        return super.createResponseEntity(problem(status, code, path), headers, status, request)
     }
 }
 

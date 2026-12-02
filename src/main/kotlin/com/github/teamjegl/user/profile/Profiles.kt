@@ -7,9 +7,11 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.JsonNode
+import java.sql.ResultSet
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 
 data class Preferences(
@@ -32,11 +34,17 @@ data class Profile(
     val updatedAt: Instant,
     @get:JsonIgnore val revision: Long,
     @get:JsonIgnore val imageId: UUID? = null,
+    @get:JsonIgnore val visibility: ProfileVisibility = ProfileVisibility(),
+    @get:JsonIgnore val searchable: Boolean = true,
+    @get:JsonIgnore val privacyUpdatedAt: Instant = createdAt,
+    @get:JsonIgnore val nicknameChangedAt: Instant? = null,
 ) {
     val imageUrl: String? get() = imageId?.let { PROFILE_IMAGE.replace("{userId}", userId.toString()) }
     val representativeBadgeId: UUID? get() = null
     val badgeCount: Int get() = 0
     val challengeCompletionCount: Int get() = 0
+
+    fun privacy(): ProfilePrivacy = ProfilePrivacy(visibility, searchable, privacyUpdatedAt)
 
     fun etag(): String = "\"$userId-$revision\""
 }
@@ -110,20 +118,22 @@ class Profiles(
         body: JsonNode,
     ): Profile {
         val current = load(userId, " for update")
-        if (ifMatch != null && ifMatch.split(',').none { it.trim() in setOf("*", current.etag()) }) {
-            throw ProfileProblem(HttpStatus.PRECONDITION_FAILED, "PRECONDITION_FAILED")
-        }
+        requireMatch(ifMatch, current.etag())
         val updated = ProfilePatch.apply(current, body)
+        val nicknameChanged = current.nickname != updated.nickname
+        if (nicknameChanged) checkNicknameCooldown(current.nicknameChangedAt)
         if (current == updated) return current
         jdbc
             .sql(
                 """
                 update profile set nickname = :nickname, bio = :bio, locale = :locale, time_zone = :zone,
+                    nickname_changed_at = case when :nicknameChanged then clock_timestamp() else nickname_changed_at end,
                     revision = revision + 1, updated_at = clock_timestamp()
                 where user_id = :id
                 """.trimIndent(),
             ).param("id", userId)
             .param("nickname", updated.nickname)
+            .param("nicknameChanged", nicknameChanged)
             .param("bio", updated.bio)
             .param("locale", updated.preferences.locale)
             .param("zone", updated.preferences.timeZone)
@@ -157,22 +167,92 @@ class Profiles(
         jdbc
             .sql("select * from profile where user_id = :id$lock")
             .param("id", userId)
-            .query { row, _ ->
-                Profile(
-                    userId,
-                    row.getString("nickname"),
-                    row.getString("bio"),
-                    Preferences(row.getString("locale"), row.getString("time_zone")),
-                    Growth(row.getInt("level"), row.getLong("total_experience")),
-                    row.getObject("created_at", OffsetDateTime::class.java).toInstant(),
-                    row.getObject("updated_at", OffsetDateTime::class.java).toInstant(),
-                    row.getLong("revision"),
-                    row.getObject("image_id", UUID::class.java),
-                )
-            }.optional()
+            .query { row, _ -> row.toProfile() }
+            .optional()
             .orElseThrow { ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND") }
+
+    @Transactional
+    fun patchPrivacy(
+        userId: UUID,
+        ifMatch: String?,
+        body: JsonNode,
+    ): Profile {
+        val current = load(userId, " for update")
+        requireMatch(ifMatch, current.etag())
+        val privacy = PrivacyPatch.apply(current.privacy(), body)
+        if (privacy == current.privacy()) return current
+        jdbc
+            .sql(
+                """
+                update profile set nickname_visibility = :nickname, image_visibility = :image,
+                    bio_visibility = :bio, level_visibility = :level, searchable = :searchable,
+                    revision = revision + 1, privacy_updated_at = statement_timestamp(), updated_at = statement_timestamp()
+                where user_id = :id
+                """.trimIndent(),
+            ).param("id", userId)
+            .param("nickname", privacy.fields.nickname.name)
+            .param("image", privacy.fields.image.name)
+            .param("bio", privacy.fields.bio.name)
+            .param("level", privacy.fields.level.name)
+            .param("searchable", privacy.searchable)
+            .update()
+        return get(userId).also(outbox::updated)
+    }
+
+    private fun requireMatch(
+        ifMatch: String?,
+        etag: String,
+    ) {
+        if (ifMatch != null && ifMatch.split(',').none { it.trim() in setOf("*", etag) }) {
+            throw ProfileProblem(HttpStatus.PRECONDITION_FAILED, "PRECONDITION_FAILED")
+        }
+    }
+
+    private fun checkNicknameCooldown(changedAt: Instant?) {
+        val availableAt = changedAt?.plus(NICKNAME_COOLDOWN_DAYS, ChronoUnit.DAYS) ?: return
+        val now =
+            jdbc
+                .sql("select clock_timestamp()")
+                .query(OffsetDateTime::class.java)
+                .single()
+                .toInstant()
+        if (now.isBefore(availableAt)) {
+            throw ProfileProblem(
+                HttpStatus.CONFLICT,
+                "USER_NICKNAME_CHANGE_TOO_SOON",
+                mapOf("nicknameChangeAvailableAt" to availableAt.toString()),
+            )
+        }
+    }
 
     private companion object {
         const val MAX_PREFIX_LENGTH = 28
+        const val NICKNAME_COOLDOWN_DAYS = 30L
     }
 }
+
+internal fun ResultSet.toProfile(): Profile {
+    val createdAt = requireNotNull(instant("created_at"))
+    return Profile(
+        getObject("user_id", UUID::class.java),
+        getString("nickname"),
+        getString("bio"),
+        Preferences(getString("locale"), getString("time_zone")),
+        Growth(getInt("level"), getLong("total_experience")),
+        createdAt,
+        requireNotNull(instant("updated_at")),
+        getLong("revision"),
+        getObject("image_id", UUID::class.java),
+        ProfileVisibility(
+            Visibility.valueOf(getString("nickname_visibility")),
+            Visibility.valueOf(getString("image_visibility")),
+            Visibility.valueOf(getString("bio_visibility")),
+            Visibility.valueOf(getString("level_visibility")),
+        ),
+        getBoolean("searchable"),
+        instant("privacy_updated_at") ?: createdAt,
+        instant("nickname_changed_at"),
+    )
+}
+
+private fun ResultSet.instant(column: String): Instant? = getObject(column, OffsetDateTime::class.java)?.toInstant()

@@ -60,6 +60,8 @@ import java.util.concurrent.TimeUnit
 )
 @Testcontainers
 @AutoConfigureMockMvc
+// Share the PostgreSQL, Kafka and storage fixtures across profile integration scenarios.
+@Suppress("LargeClass")
 class ProfileIntegrationTest {
     @Autowired
     private lateinit var kafka: KafkaTemplate<String, String>
@@ -204,7 +206,7 @@ class ProfileIntegrationTest {
             consumer.subscribe(listOf("user.profile.events"))
             send(account, activation(account, event))
             await().atMost(Duration.ofSeconds(30)).until { hasProfile(account) }
-            val patch = json.readTree("""{"nickname":"private-name","bio":"private-bio"}""")
+            val patch = json.readTree("""{"nickname":"private_name","bio":"private-bio"}""")
             profiles.patch(id, null, patch)
             profiles.patch(id, null, patch)
             val records = mutableListOf<ConsumerRecord<String, String>>()
@@ -342,6 +344,127 @@ class ProfileIntegrationTest {
           "data":{"accountId":"$account","activationReason":"$reason","activatedAt":"2026-11-28T09:05:00Z"}
         }
         """.trimIndent()
+
+    @Test
+    fun `profile privacy applies to direct lookup search and images`() {
+        val account = "01a22161-fe80-7000-8000-00000000e101"
+        val viewer = "01a22161-fe80-7000-8000-00000000e102"
+        profiles.create(UUID.randomUUID(), UUID.fromString(account))
+        stubToken(
+            "privacy-owner",
+            account,
+            "user.privacy:read user.privacy:write user.profile:write user.profile.public:read",
+        )
+        stubToken("privacy-viewer", viewer, "user.profile.public:read user.profile:read")
+        patch("privacy-owner", "*", """{"nickname":"E1_테스트","bio":"hidden"}""").andExpect { status { isOk() } }
+        patch("privacy-owner", "*", """{"nickname":"E1_second"}""").andExpect {
+            status { isConflict() }
+            jsonPath("$.code") { value("USER_NICKNAME_CHANGE_TOO_SOON") }
+            jsonPath("$.nicknameChangeAvailableAt") { isString() }
+        }
+        profiles.setImage(UUID.fromString(account), newProfileId())
+        val base = "/api/v1/profiles"
+        mvc.get("$base/$account").andExpect { status { isUnauthorized() } }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value("E1_테스트") }
+            jsonPath("$.bio") { value("hidden") }
+        }
+        mvc
+            .patch("$base/me/privacy") {
+                header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner")
+                contentType = MediaType.valueOf("application/merge-patch+json")
+                content = """{"fields":{"bio":"FOLLOWERS","image":"PRIVATE"},"searchable":false}"""
+            }.andExpect { status { isOk() } }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isOk() }
+            header { string(HttpHeaders.CACHE_CONTROL, "no-store") }
+            jsonPath("$.bio") { doesNotHaveJsonPath() }
+            jsonPath("$.imageUrl") { doesNotHaveJsonPath() }
+        }
+        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner") }.andExpect {
+            status { isOk() }
+            jsonPath("$.bio") { value("hidden") }
+        }
+        mvc
+            .get(base) {
+                header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer")
+                param("query", "E1_")
+            }.andExpect {
+                status { isOk() }
+                jsonPath("$.items") { isEmpty() }
+            }
+        mvc.get("$base/$account/image") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isNotFound() }
+            jsonPath("$.code") { value("PROFILE_IMAGE_NOT_FOUND") }
+        }
+    }
+
+    @Test
+    fun `search ranks exact matches first and paginates duplicate nicknames`() {
+        val prefix = "01a22161-fe80-7000-8000-00000000e20"
+        val viewer = "${prefix}9"
+        val nicknames = listOf("Page_테스트1", "Page_테스트", "Page_테스트", "PageX테스트")
+        nicknames.forEachIndexed { index, nickname ->
+            val id = UUID.fromString("$prefix$index")
+            profiles.create(UUID.randomUUID(), id)
+            profiles.patch(id, null, json.readTree("""{"nickname":"$nickname"}"""))
+        }
+        val hidden = UUID.fromString("${prefix}4")
+        profiles.create(UUID.randomUUID(), hidden)
+        profiles.patch(hidden, null, json.readTree("""{"nickname":"Page_테스트"}"""))
+        profiles.patchPrivacy(hidden, null, json.readTree("""{"fields":{"nickname":"PRIVATE"}}"""))
+        stubToken("page-viewer", viewer, "user.profile.public:read")
+        val order = listOf("${prefix}1", "${prefix}2", "${prefix}0")
+        var cursor: String? = null
+        order.forEachIndexed { index, expected ->
+            val page =
+                mvc
+                    .get(PROFILE_COLLECTION) {
+                        header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")
+                        param("query", "Page_테스트")
+                        param("limit", "1")
+                        cursor?.let { param("cursor", it) }
+                    }.andExpect {
+                        status { isOk() }
+                        jsonPath("$.items.length()") { value(1) }
+                        jsonPath("$.items[0].userId") { value(expected) }
+                        jsonPath("$.hasNext") { value(index < order.lastIndex) }
+                    }.andReturn()
+            val next = json.readTree(page.response.contentAsByteArray).get("nextCursor")
+            cursor = next.takeUnless { it.isNull }?.asString()
+        }
+        assertThat(cursor).isNull()
+    }
+
+    @Test
+    fun `nickname changes validate characters and allow a change after the cooldown`() {
+        val account = "01a22161-fe80-7000-8000-00000000e301"
+        val id = UUID.fromString(account)
+        profiles.create(UUID.randomUUID(), id)
+        stubToken("nickname-editor", account, "user.profile:write")
+        for (nickname in listOf("a", "ㄱ나", "hy-phen", "a".repeat(21))) {
+            patch("nickname-editor", "*", """{"nickname":"$nickname"}""").andExpect {
+                status { isBadRequest() }
+                jsonPath("$.errors[0].pointer") { value("/nickname") }
+            }
+        }
+        patch("nickname-editor", "*", """{"nickname":"가1"}""").andExpect { status { isOk() } }
+        val first = profiles.get(id)
+        patch("nickname-editor", "*", """{"nickname":"가1"}""").andExpect {
+            status { isOk() }
+            header { string(HttpHeaders.ETAG, first.etag()) }
+        }
+        jdbc
+            .sql("update profile set nickname_changed_at = clock_timestamp() - interval '30 days' where user_id = :id")
+            .param("id", id)
+            .update()
+        val maxLengthNickname = "나".repeat(20)
+        patch("nickname-editor", "*", """{"nickname":"$maxLengthNickname"}""").andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value(maxLengthNickname) }
+        }
+    }
 
     private fun verifyApi(account: String) {
         stubToken("reader", account, "user.profile:read")

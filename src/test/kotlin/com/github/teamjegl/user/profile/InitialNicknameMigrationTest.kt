@@ -25,23 +25,7 @@ class InitialNicknameMigrationTest {
         val legacyId = UUID.randomUUID()
         val chosenId = UUID.randomUUID()
         val historicalId = UUID.randomUUID()
-        jdbc
-            .sql(
-                """
-                insert into profile(
-                    user_id, nickname, locale, time_zone, level, created_at, updated_at,
-                    revision, nickname_changed_at
-                ) values
-                    (:legacyId, :legacyNickname, 'ko', 'UTC', 0, now(), now(), 0, null),
-                    (:chosenId, 'chosen_name', 'ko', 'UTC', 0, now(), now(), 4, now()),
-                    (:historicalId, :historicalNickname, 'ko', 'UTC', 0, now(), now(), 1, null)
-                """.trimIndent(),
-            ).param("legacyId", legacyId)
-            .param("legacyNickname", "old prefix $legacyId")
-            .param("chosenId", chosenId)
-            .param("historicalId", historicalId)
-            .param("historicalNickname", "chosen-$historicalId")
-            .update()
+        insertLegacyProfiles(jdbc, legacyId, chosenId, historicalId)
         val chosenQuery = jdbc.sql("select * from profile where user_id = :id").param("id", chosenId)
         val chosenBefore = chosenQuery.query().singleRow()
         val historicalQuery = jdbc.sql("select * from profile where user_id = :id").param("id", historicalId)
@@ -78,6 +62,31 @@ class InitialNicknameMigrationTest {
                 .query(String::class.java)
                 .single()
         assertThat(nickname).matches("user_[0-9a-f]{15}").doesNotContain(newId.toString())
+    }
+
+    private fun insertLegacyProfiles(
+        jdbc: JdbcClient,
+        legacyId: UUID,
+        chosenId: UUID,
+        historicalId: UUID,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile(
+                    user_id, nickname, locale, time_zone, level, created_at, updated_at,
+                    revision, nickname_changed_at
+                ) values
+                    (:legacyId, :legacyNickname, 'ko', 'UTC', 0, now(), now(), 0, null),
+                    (:chosenId, 'chosen_name', 'ko', 'UTC', 0, now(), now(), 4, now()),
+                    (:historicalId, :historicalNickname, 'ko', 'UTC', 0, now(), now(), 1, null)
+                """.trimIndent(),
+            ).param("legacyId", legacyId)
+            .param("legacyNickname", "old prefix $legacyId")
+            .param("chosenId", chosenId)
+            .param("historicalId", historicalId)
+            .param("historicalNickname", "chosen-$historicalId")
+            .update()
     }
 
     companion object {

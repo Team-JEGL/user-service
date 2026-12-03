@@ -401,6 +401,76 @@ class ProfileIntegrationTest {
     }
 
     @Test
+    fun `search rejects short queries and excludes legacy default nicknames`() {
+        val legacy = newProfileId()
+        profiles.create(UUID.randomUUID(), legacy)
+        jdbc
+            .sql("update profile set nickname = :nickname where user_id = :id")
+            .param("nickname", "LegacyDefault$legacy")
+            .param("id", legacy)
+            .update()
+        stubToken("enumeration-viewer", newProfileId().toString(), "user.profile.public:read")
+
+        nicknameSearch("enumeration-viewer", "L").andExpect {
+            status { isBadRequest() }
+            jsonPath("$.errors[0].pointer") { value("#/query/query") }
+        }
+        nicknameSearch("enumeration-viewer", "LegacyDefault").andExpect {
+            status { isOk() }
+            jsonPath("$.items") { isEmpty() }
+            jsonPath("$.hasNext") { value(false) }
+        }
+    }
+
+    @Test
+    fun `search limits requests independently by account and remote address`() {
+        val account = newProfileId()
+        stubToken("budget-viewer", account.toString(), "user.profile.public:read")
+        stubToken("budget-viewer-renewed", account.toString(), "user.profile.public:read")
+        stubToken("budget-other", newProfileId().toString(), "user.profile.public:read")
+        nicknameSearch("budget-viewer", "Search", "192.0.2.9").andExpect { status { isOk() } }
+        seedSearchBudget("user:$account", 60)
+        seedSearchBudget("ip:192.0.2.7", 120)
+
+        nicknameSearch("budget-viewer-renewed", "Search", "192.0.2.8").andExpect {
+            status { isTooManyRequests() }
+            header { string(HttpHeaders.RETRY_AFTER, "60") }
+            jsonPath("$.code") { value("RATE_LIMIT_EXCEEDED") }
+        }
+        nicknameSearch("budget-other", "Search", "192.0.2.7").andExpect { status { isTooManyRequests() } }
+        nicknameSearch("budget-other", "Search", "192.0.2.8").andExpect { status { isOk() } }
+    }
+
+    private fun seedSearchBudget(
+        subject: String,
+        requests: Int,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile_search_budget (window_start, subject, requests)
+                select date_trunc('minute', statement_timestamp()) + offset_time, :subject, :requests
+                from (values (interval '0 seconds'), (interval '1 minute')) as windows(offset_time)
+                on conflict (window_start, subject) do update set requests = excluded.requests
+                """.trimIndent(),
+            ).param("subject", subject)
+            .param("requests", requests)
+            .update()
+    }
+
+    private fun nicknameSearch(
+        token: String,
+        query: String,
+        address: String = "127.0.0.1",
+        cursor: String? = null,
+    ) = mvc.get(PROFILE_COLLECTION) {
+        with { request -> request.apply { remoteAddr = address } }
+        header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+        param("query", query)
+        cursor?.let { param("cursor", it) }
+    }
+
+    @Test
     fun `search ranks exact matches first and paginates duplicate nicknames`() {
         val prefix = "01a22161-fe80-7000-8000-00000000e20"
         val viewer = "${prefix}9"
@@ -414,6 +484,10 @@ class ProfileIntegrationTest {
         profiles.create(UUID.randomUUID(), hidden)
         profiles.patch(hidden, null, json.readTree("""{"nickname":"Page_테스트"}"""))
         profiles.patchPrivacy(hidden, null, json.readTree("""{"fields":{"nickname":"PRIVATE"}}"""))
+        val followerOnly = UUID.fromString("${prefix}5")
+        profiles.create(UUID.randomUUID(), followerOnly)
+        profiles.patch(followerOnly, null, json.readTree("""{"nickname":"Page_테스트"}"""))
+        profiles.patchPrivacy(followerOnly, null, json.readTree("""{"fields":{"nickname":"FOLLOWERS"}}"""))
         stubToken("page-viewer", viewer, "user.profile.public:read")
         val order = listOf("${prefix}1", "${prefix}2", "${prefix}0")
         var cursor: String? = null
@@ -433,8 +507,26 @@ class ProfileIntegrationTest {
                     }.andReturn()
             val next = json.readTree(page.response.contentAsByteArray).get("nextCursor")
             cursor = next.takeUnless { it.isNull }?.asString()
+            if (index == 0) assertInvalidCursorsRejected(requireNotNull(cursor))
         }
         assertThat(cursor).isNull()
+    }
+
+    private fun assertInvalidCursorsRejected(cursor: String) {
+        val signatureStart = cursor.indexOf('.') + 1
+        val replacement = if (cursor[signatureStart] == 'A') 'B' else 'A'
+        val tampered = cursor.replaceRange(signatureStart, signatureStart + 1, replacement.toString())
+        stubToken("other-page-viewer", newProfileId().toString(), "user.profile.public:read")
+        listOf(
+            nicknameSearch("page-viewer", "Page_테스트", cursor = tampered),
+            nicknameSearch("page-viewer", "OtherQuery", cursor = cursor),
+            nicknameSearch("other-page-viewer", "Page_테스트", cursor = cursor),
+        ).forEach {
+            it.andExpect {
+                status { isBadRequest() }
+                jsonPath("$.errors[0].pointer") { value("#/query/cursor") }
+            }
+        }
     }
 
     @Test

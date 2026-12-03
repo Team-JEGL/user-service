@@ -480,7 +480,8 @@ class ProfileIntegrationTest {
                         header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")
                         param("query", "Page_테스트")
                         param("limit", "1")
-                                    }.andExpect {
+                        cursor?.let { param("cursor", it) }
+                    }.andExpect {
                         status { isOk() }
                         jsonPath("$.items.length()") { value(1) }
                         jsonPath("$.items[0].userId") { value(expected) }

@@ -56,14 +56,11 @@ internal val timeZones = ZoneId.getAvailableZoneIds()
 class Profiles(
     private val jdbc: JdbcClient,
     private val outbox: ProfileOutbox,
-    @Value("\${user.profile.initial-nickname-prefix}") private val nicknamePrefix: String,
     @Value("\${user.profile.initial-locale}") private val locale: String,
     @Value("\${user.profile.initial-time-zone}") private val timeZone: String,
     @Value("\${user.profile.initial-level}") private val initialLevel: Int,
 ) {
     init {
-        val prefixLength = nicknamePrefix.codePointCount(0, nicknamePrefix.length)
-        require(prefixLength <= MAX_PREFIX_LENGTH && '\u0000' !in nicknamePrefix)
         require(localePattern.matches(locale) && timeZone in timeZones && initialLevel >= 0)
     }
 
@@ -95,12 +92,11 @@ class Profiles(
             jdbc
                 .sql(
                     """
-                    insert into profile(user_id, nickname, locale, time_zone, level, total_experience, created_at, updated_at)
-                    values (:id, :nickname, :locale, :zone, :level, :experience, current_timestamp, current_timestamp)
+                    insert into profile(user_id, locale, time_zone, level, total_experience, created_at, updated_at)
+                    values (:id, :locale, :zone, :level, :experience, current_timestamp, current_timestamp)
                     on conflict (user_id) do nothing
                     """.trimIndent(),
                 ).param("id", userId)
-                .param("nickname", "$nicknamePrefix$userId")
                 .param("locale", locale)
                 .param("zone", timeZone)
                 .param("level", growth.level)
@@ -226,7 +222,6 @@ class Profiles(
     }
 
     private companion object {
-        const val MAX_PREFIX_LENGTH = 28
         const val NICKNAME_COOLDOWN_DAYS = 30L
     }
 }

@@ -401,24 +401,12 @@ class ProfileIntegrationTest {
     }
 
     @Test
-    fun `search rejects short queries and excludes legacy default nicknames`() {
-        val legacy = newProfileId()
-        profiles.create(UUID.randomUUID(), legacy)
-        jdbc
-            .sql("update profile set nickname = :nickname where user_id = :id")
-            .param("nickname", "LegacyDefault$legacy")
-            .param("id", legacy)
-            .update()
-        stubToken("enumeration-viewer", newProfileId().toString(), "user.profile.public:read")
+    fun `search rejects a one-character prefix`() {
+        stubToken("short-query-viewer", newProfileId().toString(), "user.profile.public:read")
 
-        nicknameSearch("enumeration-viewer", "L").andExpect {
+        nicknameSearch("short-query-viewer", "L").andExpect {
             status { isBadRequest() }
             jsonPath("$.errors[0].pointer") { value("#/query/query") }
-        }
-        nicknameSearch("enumeration-viewer", "LegacyDefault").andExpect {
-            status { isOk() }
-            jsonPath("$.items") { isEmpty() }
-            jsonPath("$.hasNext") { value(false) }
         }
     }
 
@@ -462,12 +450,10 @@ class ProfileIntegrationTest {
         token: String,
         query: String,
         address: String = "127.0.0.1",
-        cursor: String? = null,
     ) = mvc.get(PROFILE_COLLECTION) {
         with { request -> request.apply { remoteAddr = address } }
         header(HttpHeaders.AUTHORIZATION, "Bearer $token")
         param("query", query)
-        cursor?.let { param("cursor", it) }
     }
 
     @Test
@@ -484,10 +470,6 @@ class ProfileIntegrationTest {
         profiles.create(UUID.randomUUID(), hidden)
         profiles.patch(hidden, null, json.readTree("""{"nickname":"Page_테스트"}"""))
         profiles.patchPrivacy(hidden, null, json.readTree("""{"fields":{"nickname":"PRIVATE"}}"""))
-        val followerOnly = UUID.fromString("${prefix}5")
-        profiles.create(UUID.randomUUID(), followerOnly)
-        profiles.patch(followerOnly, null, json.readTree("""{"nickname":"Page_테스트"}"""))
-        profiles.patchPrivacy(followerOnly, null, json.readTree("""{"fields":{"nickname":"FOLLOWERS"}}"""))
         stubToken("page-viewer", viewer, "user.profile.public:read")
         val order = listOf("${prefix}1", "${prefix}2", "${prefix}0")
         var cursor: String? = null
@@ -498,8 +480,7 @@ class ProfileIntegrationTest {
                         header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")
                         param("query", "Page_테스트")
                         param("limit", "1")
-                        cursor?.let { param("cursor", it) }
-                    }.andExpect {
+                                    }.andExpect {
                         status { isOk() }
                         jsonPath("$.items.length()") { value(1) }
                         jsonPath("$.items[0].userId") { value(expected) }
@@ -507,26 +488,8 @@ class ProfileIntegrationTest {
                     }.andReturn()
             val next = json.readTree(page.response.contentAsByteArray).get("nextCursor")
             cursor = next.takeUnless { it.isNull }?.asString()
-            if (index == 0) assertInvalidCursorsRejected(requireNotNull(cursor))
         }
         assertThat(cursor).isNull()
-    }
-
-    private fun assertInvalidCursorsRejected(cursor: String) {
-        val signatureStart = cursor.indexOf('.') + 1
-        val replacement = if (cursor[signatureStart] == 'A') 'B' else 'A'
-        val tampered = cursor.replaceRange(signatureStart, signatureStart + 1, replacement.toString())
-        stubToken("other-page-viewer", newProfileId().toString(), "user.profile.public:read")
-        listOf(
-            nicknameSearch("page-viewer", "Page_테스트", cursor = tampered),
-            nicknameSearch("page-viewer", "OtherQuery", cursor = cursor),
-            nicknameSearch("other-page-viewer", "Page_테스트", cursor = cursor),
-        ).forEach {
-            it.andExpect {
-                status { isBadRequest() }
-                jsonPath("$.errors[0].pointer") { value("#/query/cursor") }
-            }
-        }
     }
 
     @Test

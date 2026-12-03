@@ -2,12 +2,12 @@ package com.github.teamjegl.user.profile
 
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
+import java.util.Base64
 import java.util.UUID
 
 @Service
 class ProfileSearch(
     private val jdbc: JdbcClient,
-    private val cursors: ProfileSearchCursors,
 ) {
     fun search(
         viewer: UUID,
@@ -18,7 +18,7 @@ class ProfileSearch(
     ): ProfileSearchPage {
         if (!nicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
-        val position = cursor?.let { cursors.decode(it, viewer, query) }
+        val position = cursor?.let { decode(it, query) }
         val matches =
             jdbc
                 .sql(
@@ -27,7 +27,6 @@ class ProfileSearch(
                         select profile.*, case when nickname = :query then 0 else 1 end as match_rank
                         from profile
                         where searchable and (nickname_visibility = 'PUBLIC' or user_id = :viewer)
-                            and right(nickname, 36) <> user_id::text
                             and nickname like :prefix escape '!'
                     ) matches
                     where (match_rank, user_id) > (:rank, :id)
@@ -45,11 +44,39 @@ class ProfileSearch(
         val hasNext = matches.size > limit
         return ProfileSearchPage(
             page.map { it.profile.publicView(viewer, imageBaseUrl) },
-            page.lastOrNull()?.takeIf { hasNext }?.let {
-                cursors.encode(viewer, query, SearchPosition(it.rank, it.profile.userId))
-            },
+            page.lastOrNull()?.takeIf { hasNext }?.let { encode(query, it) },
             hasNext,
         )
+    }
+
+    private fun encode(
+        query: String,
+        match: Match,
+    ): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(
+            "$query:${match.rank}:${match.profile.userId}".toByteArray(),
+        )
+
+    private fun decode(
+        cursor: String,
+        query: String,
+    ): Position {
+        if (cursor.length !in 1..MAX_CURSOR_LENGTH) invalid("#/query/cursor")
+        val parts =
+            try {
+                Base64
+                    .getUrlDecoder()
+                    .decode(cursor)
+                    .decodeToString()
+                    .split(':')
+            } catch (_: IllegalArgumentException) {
+                invalid("#/query/cursor")
+            }
+        if (parts.size != CURSOR_PARTS || parts[0] != query) invalid("#/query/cursor")
+        if (parts[1] !in setOf("0", "1") || !uuid7.matches(parts[2])) {
+            invalid("#/query/cursor")
+        }
+        return Position(parts[1].toInt(), UUID.fromString(parts[2]))
     }
 
     private data class Match(
@@ -57,7 +84,14 @@ class ProfileSearch(
         val rank: Int,
     )
 
+    private data class Position(
+        val rank: Int,
+        val userId: UUID,
+    )
+
     private companion object {
+        const val CURSOR_PARTS = 3
         const val MAX_LIMIT = 100
+        const val MAX_CURSOR_LENGTH = 512
     }
 }

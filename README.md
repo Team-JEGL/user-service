@@ -18,8 +18,7 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 예를 들어 `{"preferences":{"locale":"en-US"}}`를 PATCH하면 언어만 바뀐다.
 시간대는 IANA ID를 사용하며, 두 설정 모두 null을 허용하지 않는다.
 
-프로필 생성에 필요한 초기 값은 설정으로 주입한다. 임시 닉네임은 설정한 접두사
-뒤에 사용자 UUID를 붙여 만들고, 초기 레벨은 보상 서비스 정책과 일치시켜야 한다.
+임시 닉네임은 데이터베이스에서 무작위로 생성한다. 초기 레벨 설정은 보상 서비스 정책과 일치시켜야 한다.
 
 | 환경 변수 | 설명 |
 | --- | --- |
@@ -27,7 +26,6 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 | `SPRING_KAFKA_BOOTSTRAP_SERVERS` | Kafka 연결 주소 |
 | `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI` | auth-service 토큰의 issuer |
 | `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI` | auth-service JWKS 주소 |
-| `USER_PROFILE_INITIAL_NICKNAME_PREFIX` | 임시 닉네임 접두사, 최대 28자 |
 | `USER_PROFILE_INITIAL_LOCALE`, `USER_PROFILE_INITIAL_TIME_ZONE` | 초기 언어 태그와 IANA 시간대 |
 | `USER_PROFILE_INITIAL_LEVEL` | 승인된 초기 레벨 |
 | `USER_PROFILE_DEAD_LETTER_TOPIC` | 복구 불가 메시지의 별도 Kafka 토픽 |

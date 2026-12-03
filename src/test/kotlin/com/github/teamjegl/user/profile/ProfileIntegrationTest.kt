@@ -540,7 +540,23 @@ class ProfileIntegrationTest {
     }
 
     private fun verifyInvalidSearchCursors(cursor: String) {
-        for ((query, invalidCursor) in listOf("Page_테스트" to "$cursor!", "Page_다른검색" to cursor)) {
+        val decoded =
+            Base64
+                .getUrlDecoder()
+                .decode(cursor)
+                .decodeToString()
+                .split(':')
+        val invalidPosition =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(
+                "${decoded[0]}:2:${decoded[2]}".encodeToByteArray(),
+            )
+        val invalidRequests =
+            listOf(
+                "Page_테스트" to "$cursor!",
+                "Page_테스트" to invalidPosition,
+                "Page_다른검색" to cursor,
+            )
+        for ((query, invalidCursor) in invalidRequests) {
             mvc
                 .get(PROFILE_COLLECTION) {
                     header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")

@@ -24,6 +24,7 @@ class InitialNicknameMigrationTest {
         val jdbc = JdbcClient.create(dataSource)
         val legacyId = UUID.randomUUID()
         val chosenId = UUID.randomUUID()
+        val historicalId = UUID.randomUUID()
         jdbc
             .sql(
                 """
@@ -31,15 +32,20 @@ class InitialNicknameMigrationTest {
                     user_id, nickname, locale, time_zone, level, created_at, updated_at,
                     revision, nickname_changed_at
                 ) values
-                    (:legacyId, :legacyNickname, 'ko', 'UTC', 0, now(), now(), 3, null),
-                    (:chosenId, 'chosen_name', 'ko', 'UTC', 0, now(), now(), 4, now())
+                    (:legacyId, :legacyNickname, 'ko', 'UTC', 0, now(), now(), 0, null),
+                    (:chosenId, 'chosen_name', 'ko', 'UTC', 0, now(), now(), 4, now()),
+                    (:historicalId, :historicalNickname, 'ko', 'UTC', 0, now(), now(), 1, null)
                 """.trimIndent(),
             ).param("legacyId", legacyId)
             .param("legacyNickname", "old prefix $legacyId")
             .param("chosenId", chosenId)
+            .param("historicalId", historicalId)
+            .param("historicalNickname", "chosen-$historicalId")
             .update()
         val chosenQuery = jdbc.sql("select * from profile where user_id = :id").param("id", chosenId)
         val chosenBefore = chosenQuery.query().singleRow()
+        val historicalQuery = jdbc.sql("select * from profile where user_id = :id").param("id", historicalId)
+        val historicalBefore = historicalQuery.query().singleRow()
 
         Flyway
             .configure()
@@ -54,9 +60,10 @@ class InitialNicknameMigrationTest {
                 .query()
                 .singleRow()
         assertThat(legacy["nickname"] as String).matches("user_[0-9a-f]{15}").doesNotContain(legacyId.toString())
-        assertThat(legacy["revision"]).isEqualTo(4L)
+        assertThat(legacy["revision"]).isEqualTo(1L)
         assertThat(legacy["nickname_changed_at"]).isNull()
         assertThat(chosenQuery.query().singleRow()).isEqualTo(chosenBefore)
+        assertThat(historicalQuery.query().singleRow()).isEqualTo(historicalBefore)
 
         val newId = UUID.randomUUID()
         val nickname =

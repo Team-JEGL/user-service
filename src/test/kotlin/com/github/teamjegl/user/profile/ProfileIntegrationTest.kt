@@ -47,7 +47,6 @@ import java.util.concurrent.TimeUnit
     properties = [
         "spring.security.oauth2.resourceserver.jwt.issuer-uri=https://issuer.invalid",
         "spring.security.oauth2.resourceserver.jwt.jwk-set-uri=https://issuer.invalid/jwks",
-        "user.profile.initial-nickname-prefix=test-",
         "user.profile.initial-locale=ko-KR",
         "user.profile.initial-time-zone=Asia/Seoul",
         "user.profile.initial-level=1",
@@ -96,7 +95,7 @@ class ProfileIntegrationTest {
             assertThat(hasProfile(account)).isTrue()
         }
         val previous = profiles.get(id)
-        assertThat(previous.nickname).isEqualTo("test-$account")
+        assertThat(previous.nickname).matches("user_[0-9a-f]{15}")
         profiles.patch(id, previous.etag(), json.readTree("""{"nickname":"updated"}"""))
         send(account, body)
         val replayId = "01a22161-fe80-7000-8000-0000000ee003"
@@ -346,6 +345,32 @@ class ProfileIntegrationTest {
         """.trimIndent()
 
     @Test
+    fun `profile discovery and privacy endpoints require their own scopes`() {
+        val account = newProfileId()
+        stubToken("profile-scope", account.toString(), "user.profile:read user.profile:write")
+
+        for (path in listOf(PROFILE_COLLECTION, "$PROFILE_COLLECTION/$account", MY_PRIVACY)) {
+            mvc
+                .get(path) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer profile-scope")
+                    if (path == PROFILE_COLLECTION) param("query", "Scope")
+                }.andExpect {
+                    status { isForbidden() }
+                    jsonPath("$.code") { value("AUTH_INSUFFICIENT_SCOPE") }
+                }
+        }
+        mvc
+            .patch(MY_PRIVACY) {
+                header(HttpHeaders.AUTHORIZATION, "Bearer profile-scope")
+                contentType = MediaType.valueOf("application/merge-patch+json")
+                content = """{"searchable":false}"""
+            }.andExpect {
+                status { isForbidden() }
+                jsonPath("$.code") { value("AUTH_INSUFFICIENT_SCOPE") }
+            }
+    }
+
+    @Test
     fun `profile privacy applies to direct lookup search and images`() {
         val account = "01a22161-fe80-7000-8000-00000000e101"
         val viewer = "01a22161-fe80-7000-8000-00000000e102"
@@ -374,18 +399,12 @@ class ProfileIntegrationTest {
             .patch("$base/me/privacy") {
                 header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner")
                 contentType = MediaType.valueOf("application/merge-patch+json")
-                content = """{"fields":{"bio":"FOLLOWERS","image":"PRIVATE"},"searchable":false}"""
+                content =
+                    """
+                    {"fields":{"bio":"FOLLOWERS","image":"PRIVATE","nickname":"PRIVATE","level":"PRIVATE"},"searchable":false}
+                    """.trimIndent()
             }.andExpect { status { isOk() } }
-        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
-            status { isOk() }
-            header { string(HttpHeaders.CACHE_CONTROL, "no-store") }
-            jsonPath("$.bio") { doesNotHaveJsonPath() }
-            jsonPath("$.imageUrl") { doesNotHaveJsonPath() }
-        }
-        mvc.get("$base/$account") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner") }.andExpect {
-            status { isOk() }
-            jsonPath("$.bio") { value("hidden") }
-        }
+        verifyDirectProfilePrivacy("$base/$account")
         mvc
             .get(base) {
                 header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer")
@@ -397,6 +416,23 @@ class ProfileIntegrationTest {
         mvc.get("$base/$account/image") { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
             status { isNotFound() }
             jsonPath("$.code") { value("PROFILE_IMAGE_NOT_FOUND") }
+        }
+    }
+
+    private fun verifyDirectProfilePrivacy(profilePath: String) {
+        mvc.get(profilePath) { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-viewer") }.andExpect {
+            status { isOk() }
+            header { string(HttpHeaders.CACHE_CONTROL, "no-store") }
+            jsonPath("$.bio") { doesNotHaveJsonPath() }
+            jsonPath("$.imageUrl") { doesNotHaveJsonPath() }
+            jsonPath("$.nickname") { doesNotHaveJsonPath() }
+            jsonPath("$.level") { doesNotHaveJsonPath() }
+        }
+        mvc.get(profilePath) { header(HttpHeaders.AUTHORIZATION, "Bearer privacy-owner") }.andExpect {
+            status { isOk() }
+            jsonPath("$.bio") { value("hidden") }
+            jsonPath("$.nickname") { value("E1_테스트") }
+            jsonPath("$.level") { value(1) }
         }
     }
 
@@ -469,10 +505,16 @@ class ProfileIntegrationTest {
             profiles.create(UUID.randomUUID(), id)
             profiles.patch(id, null, json.readTree("""{"nickname":"$nickname"}"""))
         }
-        val hidden = UUID.fromString("${prefix}4")
-        profiles.create(UUID.randomUUID(), hidden)
-        profiles.patch(hidden, null, json.readTree("""{"nickname":"Page_테스트"}"""))
-        profiles.patchPrivacy(hidden, null, json.readTree("""{"fields":{"nickname":"PRIVATE"}}"""))
+        listOf(Visibility.PRIVATE, Visibility.FOLLOWERS).forEachIndexed { index, visibility ->
+            val hidden = UUID.fromString("$prefix${index + 4}")
+            profiles.create(UUID.randomUUID(), hidden)
+            profiles.patch(hidden, null, json.readTree("""{"nickname":"Page_테스트"}"""))
+            profiles.patchPrivacy(
+                hidden,
+                null,
+                json.readTree("""{"fields":{"nickname":"$visibility"},"searchable":true}"""),
+            )
+        }
         stubToken("page-viewer", viewer, "user.profile.public:read")
         val order = listOf("${prefix}1", "${prefix}2", "${prefix}0")
         var cursor: String? = null
@@ -492,8 +534,41 @@ class ProfileIntegrationTest {
                     }.andReturn()
             val next = json.readTree(page.response.contentAsByteArray).get("nextCursor")
             cursor = next.takeUnless { it.isNull }?.asString()
+            if (index == 0) verifyInvalidSearchCursors(requireNotNull(cursor))
         }
         assertThat(cursor).isNull()
+    }
+
+    private fun verifyInvalidSearchCursors(cursor: String) {
+        val decoded =
+            Base64
+                .getUrlDecoder()
+                .decode(cursor)
+                .decodeToString()
+                .split(':')
+        val invalidPosition =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(
+                "${decoded[0]}:2:${decoded[2]}".encodeToByteArray(),
+            )
+        val invalidRequests =
+            listOf(
+                "Page_테스트" to "$cursor!",
+                "Page_테스트" to invalidPosition,
+                "Page_다른검색" to cursor,
+            )
+        for ((query, invalidCursor) in invalidRequests) {
+            mvc
+                .get(PROFILE_COLLECTION) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")
+                    param("query", query)
+                    param("limit", "1")
+                    param("cursor", invalidCursor)
+                }.andExpect {
+                    status { isBadRequest() }
+                    jsonPath("$.code") { value("VALIDATION_FAILED") }
+                    jsonPath("$.errors[0].pointer") { value("#/query/cursor") }
+                }
+        }
     }
 
     @Test
@@ -513,6 +588,19 @@ class ProfileIntegrationTest {
         patch("nickname-editor", "*", """{"nickname":"가1"}""").andExpect {
             status { isOk() }
             header { string(HttpHeaders.ETAG, first.etag()) }
+        }
+        jdbc
+            .sql(
+                """
+                update profile
+                set nickname_changed_at = clock_timestamp() - interval '30 days' + interval '5 seconds'
+                where user_id = :id
+                """.trimIndent(),
+            ).param("id", id)
+            .update()
+        patch("nickname-editor", "*", """{"nickname":"나1"}""").andExpect {
+            status { isConflict() }
+            jsonPath("$.code") { value("USER_NICKNAME_CHANGE_TOO_SOON") }
         }
         jdbc
             .sql("update profile set nickname_changed_at = clock_timestamp() - interval '30 days' where user_id = :id")

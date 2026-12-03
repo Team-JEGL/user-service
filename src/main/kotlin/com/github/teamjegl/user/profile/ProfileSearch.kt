@@ -16,7 +16,7 @@ class ProfileSearch(
         cursor: String?,
         imageBaseUrl: String,
     ): ProfileSearchPage {
-        if (!nicknameQueryPattern.matches(query)) invalid("#/query/query")
+        if (!nicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
         val position = cursor?.let { decode(it, query) }
         val matches =

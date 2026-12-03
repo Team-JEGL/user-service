@@ -91,7 +91,6 @@ internal object PrivacyPatch {
 }
 
 internal val nicknamePattern = Regex("[가-힣A-Za-z0-9_]{2,20}")
-internal val nicknameQueryPattern = Regex("[가-힣A-Za-z0-9_]{1,20}")
 
 internal fun invalid(pointer: String? = null): Nothing =
     throw ProfileProblem(

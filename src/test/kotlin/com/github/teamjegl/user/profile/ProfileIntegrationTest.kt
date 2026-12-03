@@ -401,6 +401,65 @@ class ProfileIntegrationTest {
     }
 
     @Test
+    fun `search rejects a one-character prefix`() {
+        stubToken("short-query-viewer", newProfileId().toString(), "user.profile.public:read")
+
+        nicknameSearch("short-query-viewer", "L").andExpect {
+            status { isBadRequest() }
+            jsonPath("$.errors[0].pointer") { value("#/query/query") }
+        }
+    }
+
+    @Test
+    fun `search limits requests independently by account and remote address`() {
+        val account = newProfileId()
+        stubToken("budget-viewer", account.toString(), "user.profile.public:read")
+        stubToken("budget-viewer-renewed", account.toString(), "user.profile.public:read")
+        val other = newProfileId()
+        stubToken("budget-other", other.toString(), "user.profile.public:read")
+        nicknameSearch("budget-viewer", "Search", "192.0.2.9").andExpect { status { isOk() } }
+        seedSearchBudget("user:$account", 60)
+        seedSearchBudget("ip:192.0.2.7", 120)
+        seedSearchBudget("ip:192.0.2.8", 119)
+        seedSearchBudget("user:$other", 59)
+
+        nicknameSearch("budget-viewer-renewed", "Search", "192.0.2.8").andExpect {
+            status { isTooManyRequests() }
+            header { string(HttpHeaders.RETRY_AFTER, "60") }
+            jsonPath("$.code") { value("RATE_LIMIT_EXCEEDED") }
+        }
+        nicknameSearch("budget-other", "Search", "192.0.2.7").andExpect { status { isTooManyRequests() } }
+        nicknameSearch("budget-other", "Search", "192.0.2.8").andExpect { status { isOk() } }
+    }
+
+    private fun seedSearchBudget(
+        subject: String,
+        requests: Int,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile_search_budget (window_start, subject, requests)
+                select date_trunc('minute', statement_timestamp()) + offset_time, :subject, :requests
+                from (values (interval '0 seconds'), (interval '1 minute')) as windows(offset_time)
+                on conflict (window_start, subject) do update set requests = excluded.requests
+                """.trimIndent(),
+            ).param("subject", subject)
+            .param("requests", requests)
+            .update()
+    }
+
+    private fun nicknameSearch(
+        token: String,
+        query: String,
+        address: String = "127.0.0.1",
+    ) = mvc.get(PROFILE_COLLECTION) {
+        with { request -> request.apply { remoteAddr = address } }
+        header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+        param("query", query)
+    }
+
+    @Test
     fun `search ranks exact matches first and paginates duplicate nicknames`() {
         val prefix = "01a22161-fe80-7000-8000-00000000e20"
         val viewer = "${prefix}9"

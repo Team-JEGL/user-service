@@ -47,7 +47,6 @@ import java.util.concurrent.TimeUnit
     properties = [
         "spring.security.oauth2.resourceserver.jwt.issuer-uri=https://issuer.invalid",
         "spring.security.oauth2.resourceserver.jwt.jwk-set-uri=https://issuer.invalid/jwks",
-        "user.profile.initial-nickname-prefix=test-",
         "user.profile.initial-locale=ko-KR",
         "user.profile.initial-time-zone=Asia/Seoul",
         "user.profile.initial-level=1",
@@ -96,7 +95,7 @@ class ProfileIntegrationTest {
             assertThat(hasProfile(account)).isTrue()
         }
         val previous = profiles.get(id)
-        assertThat(previous.nickname).isEqualTo("test-$account")
+        assertThat(previous.nickname).matches("user_[0-9a-f]{15}")
         profiles.patch(id, previous.etag(), json.readTree("""{"nickname":"updated"}"""))
         send(account, body)
         val replayId = "01a22161-fe80-7000-8000-0000000ee003"

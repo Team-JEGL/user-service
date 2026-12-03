@@ -415,10 +415,13 @@ class ProfileIntegrationTest {
         val account = newProfileId()
         stubToken("budget-viewer", account.toString(), "user.profile.public:read")
         stubToken("budget-viewer-renewed", account.toString(), "user.profile.public:read")
-        stubToken("budget-other", newProfileId().toString(), "user.profile.public:read")
+        val other = newProfileId()
+        stubToken("budget-other", other.toString(), "user.profile.public:read")
         nicknameSearch("budget-viewer", "Search", "192.0.2.9").andExpect { status { isOk() } }
         seedSearchBudget("user:$account", 60)
         seedSearchBudget("ip:192.0.2.7", 120)
+        seedSearchBudget("ip:192.0.2.8", 119)
+        seedSearchBudget("user:$other", 59)
 
         nicknameSearch("budget-viewer-renewed", "Search", "192.0.2.8").andExpect {
             status { isTooManyRequests() }

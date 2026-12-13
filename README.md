@@ -10,13 +10,19 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 
 `GET /api/v1/profiles/me`와 `PATCH /api/v1/profiles/me`는 각각
 `user.profile:read`, `user.profile:write`를 요구한다. PATCH는
-`application/merge-patch+json`과 선택적 `If-Match`를 받는다. 배지 소유권 조회
-모델이 도입되기 전에는 대표 배지 지정 요청에 409를 반환한다. 토큰 즉시 폐기 검증 전에는
+`application/merge-patch+json`과 선택적 `If-Match`를 받는다. 대표 배지 장착은
+`badge.award.events`의 `badge.award.granted.v1`(`source=/badge-service`, `partitionkey=awardId`)
+소유권 Read Model로 검증하며, 1슬롯 정규화 API(`GET`/`PATCH /api/v1/profiles/me/equipment`,
+`awardId` 참조)와 기존 `representativeBadgeId` 호환 경로(`awardId` 우선, `badgeId` 입력 시
+최신 활성 `awardId` 해석)를 함께 제공한다. 소유하지 않은 배지 장착은 `409 USER_REPRESENTATIVE_BADGE_NOT_OWNED`,
+2번째 슬롯 요청은 `409 USER_BADGE_SLOT_LIMIT_EXCEEDED`를 반환한다. 토큰 즉시 폐기 검증 전에는
 이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
 
-내 설정은 GET 응답의 `preferences.locale`과 `preferences.timeZone`에서 조회한다.
+내 설정은 GET 응답의 `preferences.locale`, `preferences.timeZone`,
+`preferences.appearanceMode`(`LIGHT`|`DARK`|`SYSTEM`, 기본 `SYSTEM`)에서 조회한다.
 예를 들어 `{"preferences":{"locale":"en-US"}}`를 PATCH하면 언어만 바뀐다.
-시간대는 IANA ID를 사용하며, 두 설정 모두 null을 허용하지 않는다.
+시간대는 IANA ID를 사용하며, 세 설정 모두 null을 허용하지 않는다. `actorKind`(`HUMAN`|`AI`, 기본 `HUMAN`)는
+서버 전용 속성이며 일반 사용자 PATCH로 변경할 수 없다.
 
 임시 닉네임은 데이터베이스에서 무작위로 생성한다. 초기 레벨 설정은 보상 서비스 정책과 일치시켜야 한다.
 

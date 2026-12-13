@@ -25,7 +25,7 @@ class ProfileKafka {
             DeadLetterPublishingRecoverer(kafka) { record, _ ->
                 val topic =
                     when (record.topic()) {
-                        EXPERIENCE_TOPIC, LEVEL_TOPIC -> "${record.topic()}.user-service.dlt"
+                        EXPERIENCE_TOPIC, LEVEL_TOPIC, BADGE_AWARD_TOPIC -> "${record.topic()}.user-service.dlt"
                         else -> deadLetterTopic
                     }
                 TopicPartition(topic, -1)
@@ -33,7 +33,11 @@ class ProfileKafka {
                 setFailIfSendResultIsError(true)
             }
         return DefaultErrorHandler(recoverer, FixedBackOff(retryInterval.toMillis(), retryAttempts)).apply {
-            addNotRetryableExceptions(InvalidActivationEvent::class.java, InvalidRewardEvent::class.java)
+            addNotRetryableExceptions(
+                InvalidActivationEvent::class.java,
+                InvalidRewardEvent::class.java,
+                InvalidBadgeAwardEvent::class.java,
+            )
         }
     }
 }

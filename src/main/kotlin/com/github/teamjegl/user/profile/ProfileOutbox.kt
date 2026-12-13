@@ -26,7 +26,12 @@ class ProfileOutbox(
         correlationId: String?,
     ) = append(profile.userId, "created", profile.createdAt, correlationId, activationId)
 
-    fun updated(profile: Profile) = append(profile.userId, "updated", profile.updatedAt)
+    fun updated(profile: Profile) = updated(profile.userId, profile.updatedAt)
+
+    fun updated(
+        userId: UUID,
+        updatedAt: Instant,
+    ) = append(userId, "updated", updatedAt)
 
     private fun append(
         userId: UUID,

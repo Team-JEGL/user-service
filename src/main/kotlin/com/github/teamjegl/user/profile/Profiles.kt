@@ -14,9 +14,21 @@ import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 
+enum class AppearanceMode {
+    LIGHT,
+    DARK,
+    SYSTEM,
+}
+
+enum class ActorKind {
+    HUMAN,
+    AI,
+}
+
 data class Preferences(
     val locale: String,
     val timeZone: String,
+    val appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,
 )
 
 data class Growth(
@@ -38,10 +50,12 @@ data class Profile(
     @get:JsonIgnore val searchable: Boolean = true,
     @get:JsonIgnore val privacyUpdatedAt: Instant = createdAt,
     @get:JsonIgnore val nicknameChangedAt: Instant? = null,
+    val actorKind: ActorKind = ActorKind.HUMAN,
+    val equipment: ProfileEquipment = ProfileEquipment(),
+    val badgeCount: Int = 0,
 ) {
     val imageUrl: String? get() = imageId?.let { PROFILE_IMAGE.replace("{userId}", userId.toString()) }
-    val representativeBadgeId: UUID? get() = null
-    val badgeCount: Int get() = 0
+    val representativeBadgeId: UUID? get() = equipment.primarySlot()?.badgeId
     val challengeCompletionCount: Int get() = 0
 
     fun privacy(): ProfilePrivacy = ProfilePrivacy(visibility, searchable, privacyUpdatedAt)
@@ -56,6 +70,7 @@ internal val timeZones = ZoneId.getAvailableZoneIds()
 class Profiles(
     private val jdbc: JdbcClient,
     private val outbox: ProfileOutbox,
+    private val equipmentStore: ProfileEquipmentStore,
     @Value("\${user.profile.initial-locale}") private val locale: String,
     @Value("\${user.profile.initial-time-zone}") private val timeZone: String,
     @Value("\${user.profile.initial-level}") private val initialLevel: Int,
@@ -115,14 +130,22 @@ class Profiles(
     ): Profile {
         val current = load(userId, " for update")
         requireMatch(ifMatch, current.etag())
-        val updated = ProfilePatch.apply(current, body)
+        val applied = ProfilePatch.apply(current, body)
+        val updated = applied.profile
         val nicknameChanged = current.nickname != updated.nickname
         if (nicknameChanged) checkNicknameCooldown(current.nicknameChangedAt)
-        if (current == updated) return current
+        val equipmentChanged =
+            when (val badge = applied.representativeBadge) {
+                RepresentativeBadgePatch.Unchanged -> false
+                RepresentativeBadgePatch.Clear -> equipmentStore.clearPrimarySlot(userId)
+                is RepresentativeBadgePatch.Equip -> equipmentStore.equipRepresentativeBadge(userId, badge.candidateId)
+            }
+        if (current == updated && !equipmentChanged) return current
         jdbc
             .sql(
                 """
                 update profile set nickname = :nickname, bio = :bio, locale = :locale, time_zone = :zone,
+                    appearance_mode = :appearanceMode,
                     nickname_changed_at = case when :nicknameChanged then clock_timestamp() else nickname_changed_at end,
                     revision = revision + 1, updated_at = clock_timestamp()
                 where user_id = :id
@@ -133,6 +156,28 @@ class Profiles(
             .param("bio", updated.bio)
             .param("locale", updated.preferences.locale)
             .param("zone", updated.preferences.timeZone)
+            .param("appearanceMode", updated.preferences.appearanceMode.name)
+            .update()
+        return get(userId).also(outbox::updated)
+    }
+
+    @Transactional
+    fun patchEquipment(
+        userId: UUID,
+        ifMatch: String?,
+        body: JsonNode,
+    ): Profile {
+        val current = load(userId, " for update")
+        requireMatch(ifMatch, current.etag())
+        val selections = EquipmentPatch.parse(body)
+        if (!equipmentStore.replaceBadgeSlots(userId, selections)) return current
+        jdbc
+            .sql(
+                """
+                update profile set revision = revision + 1, updated_at = clock_timestamp()
+                where user_id = :id
+                """.trimIndent(),
+            ).param("id", userId)
             .update()
         return get(userId).also(outbox::updated)
     }
@@ -166,6 +211,10 @@ class Profiles(
             .query { row, _ -> row.toProfile() }
             .optional()
             .orElseThrow { ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND") }
+            .copy(
+                equipment = equipmentStore.load(userId),
+                badgeCount = equipmentStore.activeBadgeCount(userId),
+            )
 
     @Transactional
     fun patchPrivacy(
@@ -232,7 +281,11 @@ internal fun ResultSet.toProfile(): Profile {
         getObject("user_id", UUID::class.java),
         getString("nickname"),
         getString("bio"),
-        Preferences(getString("locale"), getString("time_zone")),
+        Preferences(
+            getString("locale"),
+            getString("time_zone"),
+            AppearanceMode.valueOf(getString("appearance_mode")),
+        ),
         Growth(getInt("level"), getLong("total_experience")),
         createdAt,
         requireNotNull(instant("updated_at")),
@@ -247,6 +300,7 @@ internal fun ResultSet.toProfile(): Profile {
         getBoolean("searchable"),
         instant("privacy_updated_at") ?: createdAt,
         instant("nickname_changed_at"),
+        ActorKind.valueOf(getString("actor_kind")),
     )
 }
 

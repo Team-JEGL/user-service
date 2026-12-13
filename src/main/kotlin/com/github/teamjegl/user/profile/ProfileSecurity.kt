@@ -56,8 +56,8 @@ class ProfileSecurity {
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
                 it.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                it.requestMatchers(HttpMethod.GET, MY_PROFILE).hasAuthority("SCOPE_$READ_SCOPE")
-                it.requestMatchers(HttpMethod.PATCH, MY_PROFILE).hasAuthority("SCOPE_$WRITE_SCOPE")
+                it.requestMatchers(HttpMethod.GET, MY_PROFILE, MY_EQUIPMENT).hasAuthority("SCOPE_$READ_SCOPE")
+                it.requestMatchers(HttpMethod.PATCH, MY_PROFILE, MY_EQUIPMENT).hasAuthority("SCOPE_$WRITE_SCOPE")
                 it.requestMatchers(HttpMethod.GET, PROFILE_IMAGE).hasAuthority("SCOPE_$READ_SCOPE")
                 it.requestMatchers(HttpMethod.PUT, MY_PROFILE_IMAGE).hasAuthority("SCOPE_$WRITE_SCOPE")
                 it.requestMatchers(HttpMethod.GET, MY_PRIVACY).hasAuthority("SCOPE_$PRIVACY_READ_SCOPE")
@@ -91,32 +91,27 @@ class ProfileSecurity {
     private fun requiredScope(request: HttpServletRequest): String? {
         val path = request.requestURI.removePrefix(request.contextPath)
         return when (request.method) {
-            "GET" -> {
-                when {
-                    path == MY_PROFILE || imagePath.matches(path) -> READ_SCOPE
-                    path == MY_PRIVACY -> PRIVACY_READ_SCOPE
-                    path == PROFILE_COLLECTION || publicProfilePath.matches(path) -> PUBLIC_READ_SCOPE
-                    else -> null
-                }
-            }
-
-            "PATCH" -> {
-                when (path) {
-                    MY_PROFILE -> WRITE_SCOPE
-                    MY_PRIVACY -> PRIVACY_WRITE_SCOPE
-                    else -> null
-                }
-            }
-
-            "PUT" -> {
-                WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE }
-            }
-
-            else -> {
-                null
-            }
+            "GET" -> requiredGetScope(path)
+            "PATCH" -> requiredPatchScope(path)
+            "PUT" -> WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE }
+            else -> null
         }
     }
+
+    private fun requiredGetScope(path: String): String? =
+        when {
+            path == MY_PROFILE || path == MY_EQUIPMENT || imagePath.matches(path) -> READ_SCOPE
+            path == MY_PRIVACY -> PRIVACY_READ_SCOPE
+            path == PROFILE_COLLECTION || publicProfilePath.matches(path) -> PUBLIC_READ_SCOPE
+            else -> null
+        }
+
+    private fun requiredPatchScope(path: String): String? =
+        when (path) {
+            MY_PROFILE, MY_EQUIPMENT -> WRITE_SCOPE
+            MY_PRIVACY -> PRIVACY_WRITE_SCOPE
+            else -> null
+        }
 
     private fun writeProblem(
         json: JsonMapper,

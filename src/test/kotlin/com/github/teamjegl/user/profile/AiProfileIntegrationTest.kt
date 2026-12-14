@@ -42,6 +42,9 @@ import java.time.Duration
 import java.time.Instant
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @SpringBootTest(
     classes = [UserServiceApplication::class],
@@ -69,6 +72,9 @@ class AiProfileIntegrationTest {
 
     @Autowired
     private lateinit var profiles: Profiles
+
+    @Autowired
+    private lateinit var rewardGrowth: RewardGrowth
 
     @Autowired
     private lateinit var kafka: KafkaTemplate<String, String>
@@ -256,6 +262,59 @@ class AiProfileIntegrationTest {
                 status { isPreconditionFailed() }
                 jsonPath("$.code") { value("PRECONDITION_FAILED") }
             }
+    }
+
+    @Test
+    fun `non-string scope or scp arrays return 403 AUTH_INSUFFICIENT_SCOPE instead of 500`() {
+        val path = "$INTERNAL_AI_PROFILES/${newProfileId()}"
+        val malformedScope =
+            signToken(
+                audiences = listOf("user-service"),
+                scope = null,
+                extraClaims = mapOf("scope" to listOf(123), "scp" to listOf(456)),
+            )
+        mvc
+            .get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer $malformedScope") }
+            .andExpect {
+                status { isForbidden() }
+                header { string(HttpHeaders.WWW_AUTHENTICATE, containsString("scope=\"$AI_PROFILE_WRITE_SCOPE\"")) }
+                jsonPath("$.code") { value("AUTH_INSUFFICIENT_SCOPE") }
+            }
+    }
+
+    @Test
+    fun `concurrent identical PUTs serialize cleanly and preserve pre-arrived reward growth`() {
+        val aiUserId = newProfileId()
+        rewardGrowth.apply(newProfileId(), aiUserId, experience = 250L, level = 3)
+        val serviceToken = signToken(audiences = listOf("user-service"))
+        val body = """{"approvedConfigVersion":1,"nickname":"ConcurrentAi"}"""
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val futures =
+                (1..4).map {
+                    pool.submit<Int> {
+                        assertThat(start.await(10, TimeUnit.SECONDS)).isTrue()
+                        mvc
+                            .put("$INTERNAL_AI_PROFILES/$aiUserId") {
+                                header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+                                contentType = MediaType.APPLICATION_JSON
+                                content = body
+                            }.andReturn()
+                            .response
+                            .status
+                    }
+                }
+            start.countDown()
+            val statuses = futures.map { it.get(30, TimeUnit.SECONDS) }
+            assertThat(statuses.count { it == 201 }).isEqualTo(1)
+            assertThat(statuses.count { it == 200 }).isEqualTo(3)
+        } finally {
+            pool.shutdownNow()
+        }
+        assertThat(outboxCount(aiUserId)).isEqualTo(1)
+        val persisted = profiles.get(aiUserId)
+        assertThat(persisted.growth).isEqualTo(Growth(level = 3, totalExperience = 250L))
     }
 
     private fun provisionAiProfile(
@@ -527,7 +586,7 @@ class AiProfileIntegrationTest {
         audiences: List<String>,
         subject: String = AI_AGENT_CLIENT_ID,
         clientId: String = AI_AGENT_CLIENT_ID,
-        scope: String = AI_PROFILE_WRITE_SCOPE,
+        scope: String? = AI_PROFILE_WRITE_SCOPE,
         includeIssuedAt: Boolean = true,
         extraClaims: Map<String, Any> = emptyMap(),
     ): String {
@@ -541,7 +600,7 @@ class AiProfileIntegrationTest {
                 .expirationTime(Date.from(now.plusSeconds(300)))
                 .jwtID(newProfileId().toString())
                 .claim("client_id", clientId)
-                .claim("scope", scope)
+        if (scope != null) builder.claim("scope", scope)
         if (includeIssuedAt) builder.issueTime(Date.from(now.minusSeconds(10)))
         extraClaims.forEach { (name, value) -> builder.claim(name, value) }
         val header =

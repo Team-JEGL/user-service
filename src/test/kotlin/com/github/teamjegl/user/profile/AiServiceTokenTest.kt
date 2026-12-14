@@ -3,6 +3,8 @@ package com.github.teamjegl.user.profile
 import com.nimbusds.jose.JOSEObjectType
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.JWSObject
+import com.nimbusds.jose.Payload
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
@@ -45,6 +47,12 @@ class AiServiceTokenTest {
                     token(listOf("user-service"), issuer = "https://other.invalid"),
                     token(listOf("user-service"), expires = Instant.now().minusSeconds(300)),
                     token(listOf("user-service"), includeIssuedAt = false),
+                    rawPayloadToken(
+                        """{"iss":"$ISSUER","sub":"$AI_AGENT_CLIENT_ID","aud":["user-service"],""" +
+                            """"exp":${Instant.now().plusSeconds(300).epochSecond},"iat":null,""" +
+                            """"jti":"${newProfileId()}","client_id":"$AI_AGENT_CLIENT_ID",""" +
+                            """"scope":"$AI_PROFILE_WRITE_SCOPE"}""",
+                    ),
                     token(listOf("user-service"), issuedAt = Instant.now().plusSeconds(120)),
                     token(listOf("user-service"), jti = null),
                     token(listOf("user-service"), jti = " "),
@@ -150,6 +158,18 @@ class AiServiceTokenTest {
                 val signingKey = if (correctSignature) key else RSAKeyGenerator(2048).generate()
                 sign(RSASSASigner(signingKey))
             }.serialize()
+    }
+
+    private fun rawPayloadToken(jsonPayload: String): String {
+        val header =
+            JWSHeader
+                .Builder(JWSAlgorithm.RS256)
+                .type(JOSEObjectType("at+jwt"))
+                .keyID(key.keyID)
+                .build()
+        return JWSObject(header, Payload(jsonPayload))
+            .apply { sign(RSASSASigner(key)) }
+            .serialize()
     }
 
     private companion object {

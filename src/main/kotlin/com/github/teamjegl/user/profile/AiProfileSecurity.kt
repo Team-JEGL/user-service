@@ -14,6 +14,7 @@ import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.authorization.AuthorizationManager
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.http.SessionCreationPolicy
+import org.springframework.security.core.authority.SimpleGrantedAuthority
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2Error
@@ -28,11 +29,14 @@ import org.springframework.security.oauth2.jwt.JwtTypeValidator
 import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.MappedJwtClaimSetConverter
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.access.intercept.RequestAuthorizationContext
 import tools.jackson.databind.json.JsonMapper
+import java.time.Instant
+import java.util.Date
 
 internal const val AI_PROFILE_WRITE_SCOPE = "user.ai-profile:write"
 internal const val AI_AGENT_CLIENT_ID = "svc-ai-agent"
@@ -91,7 +95,10 @@ class AiProfileSecurity {
                 it.requestMatchers(HttpMethod.PUT, INTERNAL_AI_PROFILE).access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer { resource ->
-                resource.jwt { it.decoder(serviceJwtDecoder.decoder) }
+                resource.jwt { jwt ->
+                    jwt.decoder(serviceJwtDecoder.decoder)
+                    jwt.jwtAuthenticationConverter(aiServiceJwtAuthenticationConverter())
+                }
                 resource.authenticationEntryPoint { request, response, error ->
                     val challenge =
                         if (error is OAuth2AuthenticationException) "Bearer error=\"invalid_token\"" else "Bearer"
@@ -163,10 +170,23 @@ internal fun isAiAgentServiceToken(jwt: Jwt): Boolean {
 private fun noSyntheticIatConverter(): Converter<Map<String, Any>, Map<String, Any>> {
     val delegate = MappedJwtClaimSetConverter.withDefaults(emptyMap())
     return Converter { claims ->
+        val rawIat = claims[JwtClaimNames.IAT]
+        val validRawIat = rawIat is Instant || rawIat is Date || rawIat is Number
         val converted = LinkedHashMap(requireNotNull(delegate.convert(claims)))
-        if (JwtClaimNames.IAT !in claims) {
+        if (!validRawIat) {
             converted.remove(JwtClaimNames.IAT)
         }
         converted
     }
 }
+
+private fun aiServiceJwtAuthenticationConverter(): JwtAuthenticationConverter =
+    JwtAuthenticationConverter().apply {
+        setJwtGrantedAuthoritiesConverter { token ->
+            (token.claims["scope"] as? String)
+                ?.split(' ')
+                ?.filter(String::isNotBlank)
+                ?.map { SimpleGrantedAuthority("SCOPE_$it") }
+                .orEmpty()
+        }
+    }

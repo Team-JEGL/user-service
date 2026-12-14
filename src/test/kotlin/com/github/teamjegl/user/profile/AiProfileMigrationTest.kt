@@ -25,7 +25,9 @@ class AiProfileMigrationTest {
             .migrate()
         val jdbc = JdbcClient.create(dataSource)
         val humanId = newProfileId()
+        val preExistingAiId = newProfileId()
         seedHumanProfile(jdbc, humanId)
+        seedV8AiProfile(jdbc, preExistingAiId)
         val before =
             jdbc
                 .sql("select * from profile where user_id = :id")
@@ -48,6 +50,13 @@ class AiProfileMigrationTest {
                 .singleRow()
         before.forEach { (column, value) -> assertThat(after[column]).isEqualTo(value) }
         assertThat(after["ai_config_version"]).isNull()
+        val backfilledVersion =
+            jdbc
+                .sql("select ai_config_version from profile where user_id = :id")
+                .param("id", preExistingAiId)
+                .query(Long::class.java)
+                .single()
+        assertThat(backfilledVersion).isEqualTo(1L)
 
         verifyHumanConstraints(jdbc, humanId)
         verifyAiInsertConstraints(jdbc)
@@ -63,6 +72,20 @@ class AiProfileMigrationTest {
                 """
                 insert into profile(user_id, nickname, locale, time_zone, level, created_at, updated_at)
                 values (:id, 'HumanSeed', 'ko-KR', 'Asia/Seoul', 1, now(), now())
+                """.trimIndent(),
+            ).param("id", userId)
+            .update()
+    }
+
+    private fun seedV8AiProfile(
+        jdbc: JdbcClient,
+        userId: UUID,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile(user_id, nickname, locale, time_zone, level, actor_kind, created_at, updated_at)
+                values (:id, 'PreV9Ai', 'ko-KR', 'Asia/Seoul', 1, 'AI', now(), now())
                 """.trimIndent(),
             ).param("id", userId)
             .update()

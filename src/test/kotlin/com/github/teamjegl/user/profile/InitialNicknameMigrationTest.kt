@@ -34,6 +34,7 @@ class InitialNicknameMigrationTest {
         Flyway
             .configure()
             .dataSource(dataSource)
+            .target("6")
             .load()
             .migrate()
 

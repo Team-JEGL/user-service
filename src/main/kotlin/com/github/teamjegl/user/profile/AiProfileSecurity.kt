@@ -42,6 +42,8 @@ internal const val AI_PROFILE_WRITE_SCOPE = "user.ai-profile:write"
 internal const val AI_AGENT_CLIENT_ID = "svc-ai-agent"
 
 private val internalAiProfilePath = Regex("/api/v1/internal/ai-profiles/[^/]+")
+private val internalAiChannelProfilePath = Regex("/api/v1/internal/ai-profiles/[^/]+/channels/[^/]+")
+private val internalAiChannelImagePath = Regex("/api/v1/internal/ai-profiles/[^/]+/channels/[^/]+/image")
 private val userOnlyTokenClaims = setOf("roles", "sid", "auth_time", "amr", "acr")
 
 /**
@@ -91,8 +93,15 @@ class AiProfileSecurity {
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
                 it.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                it.requestMatchers(HttpMethod.GET, INTERNAL_AI_PROFILE).access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
-                it.requestMatchers(HttpMethod.PUT, INTERNAL_AI_PROFILE).access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
+                it
+                    .requestMatchers(HttpMethod.GET, INTERNAL_AI_PROFILE, INTERNAL_AI_CHANNEL_PROFILE)
+                    .access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
+                it
+                    .requestMatchers(HttpMethod.PUT, INTERNAL_AI_PROFILE, INTERNAL_AI_CHANNEL_PROFILE_IMAGE)
+                    .access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
+                it
+                    .requestMatchers(HttpMethod.PATCH, INTERNAL_AI_CHANNEL_PROFILE)
+                    .access(aiServiceAccess(AI_PROFILE_WRITE_SCOPE))
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer { resource ->
                 resource.jwt { jwt ->
@@ -134,8 +143,25 @@ class AiProfileSecurity {
 
     private fun requiredInternalScope(request: HttpServletRequest): String? {
         val path = request.requestURI.removePrefix(request.contextPath)
-        val allowedMethod = request.method == HttpMethod.GET.name() || request.method == HttpMethod.PUT.name()
-        return AI_PROFILE_WRITE_SCOPE.takeIf { allowedMethod && internalAiProfilePath.matches(path) }
+        val matched =
+            when (request.method) {
+                HttpMethod.GET.name() -> {
+                    internalAiProfilePath.matches(path) || internalAiChannelProfilePath.matches(path)
+                }
+
+                HttpMethod.PUT.name() -> {
+                    internalAiProfilePath.matches(path) || internalAiChannelImagePath.matches(path)
+                }
+
+                HttpMethod.PATCH.name() -> {
+                    internalAiChannelProfilePath.matches(path)
+                }
+
+                else -> {
+                    false
+                }
+            }
+        return AI_PROFILE_WRITE_SCOPE.takeIf { matched }
     }
 }
 

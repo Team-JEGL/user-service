@@ -14,7 +14,6 @@ import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
-import org.springframework.web.servlet.support.ServletUriComponentsBuilder
 import tools.jackson.databind.JsonNode
 import java.util.UUID
 
@@ -27,6 +26,7 @@ class ProfileDiscoveryController(
     private val profiles: Profiles,
     private val search: ProfileSearch,
     private val searchRateLimit: ProfileSearchRateLimit,
+    private val viewerRelation: ProfileViewerRelationPort,
 ) {
     @GetMapping(PUBLIC_PROFILE)
     fun profile(
@@ -34,11 +34,14 @@ class ProfileDiscoveryController(
         @PathVariable userId: String,
     ): ResponseEntity<Map<String, Any?>> {
         if (!uuid7.matches(userId)) invalid()
-        val profile = profiles.get(UUID.fromString(userId))
+        val ownerId = UUID.fromString(userId)
+        val viewerId = UUID.fromString(jwt.subject)
+        val profile = profiles.get(ownerId)
+        val follower = ownerId != viewerId && viewerRelation.isFollower(ownerId, viewerId)
         return ResponseEntity
             .ok()
             .cacheControl(CacheControl.noStore())
-            .body(profile.publicView(UUID.fromString(jwt.subject), imageBaseUrl()))
+            .body(profile.publicView(viewerId, follower))
     }
 
     @GetMapping(PROFILE_COLLECTION)
@@ -62,7 +65,7 @@ class ProfileDiscoveryController(
         return ResponseEntity
             .ok()
             .cacheControl(CacheControl.noStore())
-            .body(search.search(viewer, nickname, size, cursor, imageBaseUrl()))
+            .body(search.search(viewer, nickname, size, cursor))
     }
 
     @GetMapping(MY_PRIVACY)
@@ -79,8 +82,6 @@ class ProfileDiscoveryController(
         val profile = profiles.patchPrivacy(UUID.fromString(jwt.subject), ifMatch, body)
         return privacyResponse(profile)
     }
-
-    private fun imageBaseUrl(): String = ServletUriComponentsBuilder.fromCurrentContextPath().toUriString()
 
     private fun privacyResponse(profile: Profile): ResponseEntity<ProfilePrivacy> =
         ResponseEntity

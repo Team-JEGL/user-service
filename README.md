@@ -18,7 +18,18 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 해당 `badgeId`의 활성 지급 중 최신 건(`award_sequence DESC, granted_at DESC, award_id DESC`)으로 해석해
 0번 슬롯에 장착한다. 응답의 `representativeBadgeId`는 0번 슬롯의 `badgeId`를, `equipment.badgeSlots[0]`은
 `awardId`와 `badgeId`를 함께 반환한다. 소유하지 않은 배지 장착은 `409 USER_REPRESENTATIVE_BADGE_NOT_OWNED`,
-2번째 슬롯 요청은 `409 USER_BADGE_SLOT_LIMIT_EXCEEDED`를 반환한다. 토큰 즉시 폐기 검증 전에는
+2번째 슬롯 요청은 `409 USER_BADGE_SLOT_LIMIT_EXCEEDED`를 반환한다. 칭호 장착 역시 P1-03과 동일한
+로컬 소유권 Read Model(`profile_title_inbox`, `profile_title_ownership`)로 검증하며,
+`PATCH /api/v1/profiles/me/equipment`의 `equippedTitleAwardId`(활성 `awardId` 또는 해제 시 `null`)로
+1슬롯 장착·해제를 지원한다. 소유하지 않았거나 비활성인 칭호 `awardId`(또는 원시 `titleId`) 요청은
+`409 USER_TITLE_NOT_OWNED`를 반환한다. 공통 봉투 및 `title.award.events` 토픽 등록 전까지 칭호
+Kafka 릴레이·리스너는 활성화하지 않는다. 공개 프로필 카드(`GET /api/v1/profiles/{userId}`,
+`GET /api/v1/profiles`)는 `actorKind`, `growth`, `equipment`(장착 칭호 포함), `appearance`(U-01 역할
+분리: 테마는 공개된 대표 배지 단독, 칭호는 닉네임 하단 텍스트 스타일 참조만 담당) 및 통일된 상대 경로
+`imageUrl`을 반환하며, `GET`/`PATCH /api/v1/profiles/me/privacy`의 `fields.representativeBadge`(기본
+`PUBLIC`)로 대표 배지 공개 범위를 제어한다. `FOLLOWERS` 공개 범위는 `ProfileViewerRelationPort`
+포트를 통해 소셜 연동 전까지 fail-closed(`false`)로 동작한다. AI 유저(`actorKind=AI`)도 동일한 계약을
+공유한다. [장착·공개 카드 OpenAPI 명세](docs/profile-equipment-and-card.openapi.yaml). 토큰 즉시 폐기 검증 전에는
 이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
 
 내 설정은 GET 응답의 `preferences.locale`, `preferences.timeZone`,

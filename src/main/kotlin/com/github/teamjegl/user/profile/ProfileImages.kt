@@ -13,6 +13,7 @@ import java.util.UUID
 class ProfileImages(
     private val profiles: Profiles,
     private val storage: ProfileImageStorage,
+    private val viewerRelation: ProfileViewerRelationPort = DefaultProfileViewerRelationPort(),
 ) {
     fun replace(
         userId: UUID,
@@ -39,7 +40,9 @@ class ProfileImages(
         withStorage {
             val profile = profiles.get(userId)
             val id = profile.imageId
-            if (id == null || !profile.visibility.image.visibleToOwnerOrPublic(userId == viewer)) {
+            val owner = userId == viewer
+            val follower = !owner && viewerRelation.isFollower(userId, viewer)
+            if (id == null || !profile.visibility.image.visibleTo(owner, follower)) {
                 throw ProfileProblem(HttpStatus.NOT_FOUND, "PROFILE_IMAGE_NOT_FOUND")
             }
             val stored = storage.read(ProfileImageId(userId.toString(), id.toString())) ?: unavailable()

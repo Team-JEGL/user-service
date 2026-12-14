@@ -57,6 +57,7 @@ data class Profile(
 ) {
     val imageUrl: String? get() = imageId?.let { PROFILE_IMAGE.replace("{userId}", userId.toString()) }
     val representativeBadgeId: UUID? get() = equipment.primarySlot()?.badgeId
+    val appearance: ProfileAppearance get() = equipment.appearance()
     val challengeCompletionCount: Int get() = 0
 
     fun privacy(): ProfilePrivacy = ProfilePrivacy(visibility, searchable, privacyUpdatedAt)
@@ -174,8 +175,8 @@ class Profiles(
     ): Profile {
         val current = load(userId, " for update")
         requireMatch(ifMatch, current.etag())
-        val selections = EquipmentPatch.parse(body)
-        if (!equipmentStore.replaceBadgeSlots(userId, selections)) return current
+        val request = EquipmentPatch.parse(body)
+        if (!equipmentStore.applyPatch(userId, request)) return current
         jdbc
             .sql(
                 """
@@ -235,7 +236,8 @@ class Profiles(
             .sql(
                 """
                 update profile set nickname_visibility = :nickname, image_visibility = :image,
-                    bio_visibility = :bio, level_visibility = :level, searchable = :searchable,
+                    bio_visibility = :bio, level_visibility = :level,
+                    representative_badge_visibility = :representativeBadge, searchable = :searchable,
                     revision = revision + 1, privacy_updated_at = statement_timestamp(), updated_at = statement_timestamp()
                 where user_id = :id
                 """.trimIndent(),
@@ -244,6 +246,7 @@ class Profiles(
             .param("image", privacy.fields.image.name)
             .param("bio", privacy.fields.bio.name)
             .param("level", privacy.fields.level.name)
+            .param("representativeBadge", privacy.fields.representativeBadge.name)
             .param("searchable", privacy.searchable)
             .update()
         return load(userId, "").also(outbox::updated)
@@ -301,6 +304,7 @@ internal fun ResultSet.toProfile(): Profile {
             Visibility.valueOf(getString("image_visibility")),
             Visibility.valueOf(getString("bio_visibility")),
             Visibility.valueOf(getString("level_visibility")),
+            Visibility.valueOf(getString("representative_badge_visibility")),
         ),
         getBoolean("searchable"),
         instant("privacy_updated_at") ?: createdAt,

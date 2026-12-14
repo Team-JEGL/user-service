@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.HttpStatus
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.JsonNode
 import java.sql.ResultSet
@@ -117,10 +118,14 @@ class Profiles(
                 .param("level", growth.level)
                 .param("experience", growth.totalExperience)
                 .update()
-        if (created == 1) outbox.created(get(userId), eventId, correlationId)
+        if (created == 1) outbox.created(load(userId, ""), eventId, correlationId)
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun get(userId: UUID): Profile = load(userId, "")
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    fun getEquipment(userId: UUID): ProfileEquipmentSnapshot = equipmentStore.loadSnapshot(userId)
 
     @Transactional
     fun patch(
@@ -158,7 +163,7 @@ class Profiles(
             .param("zone", updated.preferences.timeZone)
             .param("appearanceMode", updated.preferences.appearanceMode.name)
             .update()
-        return get(userId).also(outbox::updated)
+        return load(userId, "").also(outbox::updated)
     }
 
     @Transactional
@@ -179,7 +184,7 @@ class Profiles(
                 """.trimIndent(),
             ).param("id", userId)
             .update()
-        return get(userId).also(outbox::updated)
+        return load(userId, "").also(outbox::updated)
     }
 
     @Transactional
@@ -198,7 +203,7 @@ class Profiles(
                 .param("imageId", imageId)
                 .update()
         if (updated == 0) throw ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND")
-        outbox.updated(get(userId))
+        outbox.updated(load(userId, ""))
     }
 
     private fun load(
@@ -241,7 +246,7 @@ class Profiles(
             .param("level", privacy.fields.level.name)
             .param("searchable", privacy.searchable)
             .update()
-        return get(userId).also(outbox::updated)
+        return load(userId, "").also(outbox::updated)
     }
 
     private fun requireMatch(

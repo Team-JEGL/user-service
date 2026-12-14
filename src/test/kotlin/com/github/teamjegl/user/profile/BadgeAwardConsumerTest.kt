@@ -25,6 +25,8 @@ class BadgeAwardConsumerTest {
         consumer.receive(awardId.toString(), """{"type":"badge.award.future.v1"}""")
         verifyNoInteractions(ownership)
 
+        val longTier = "tier-" + "a".repeat(65)
+        val largeSequence = Int.MAX_VALUE.toLong() + 1L
         val body =
             """
             {
@@ -41,9 +43,9 @@ class BadgeAwardConsumerTest {
                 "awardId":"$awardId",
                 "badgeId":"$badgeId",
                 "userId":"$userId",
-                "tier":"gold-1",
+                "tier":"$longTier",
                 "badgeVisibility":"PUBLIC",
-                "awardSequence":1,
+                "awardSequence":$largeSequence,
                 "source":{"type":"ADMIN_GRANT","id":"$sourceId"},
                 "grantedAt":"2026-12-14T08:00:00Z"
               }
@@ -56,9 +58,9 @@ class BadgeAwardConsumerTest {
                 awardId = awardId,
                 badgeId = badgeId,
                 userId = userId,
-                tier = "gold-1",
+                tier = longTier,
                 visibility = BadgeOwnershipVisibility.PUBLIC,
-                awardSequence = 1,
+                awardSequence = largeSequence,
                 sourceType = "ADMIN_GRANT",
                 sourceId = sourceId,
                 grantedAt = Instant.parse("2026-12-14T08:00:00Z"),
@@ -78,9 +80,11 @@ class BadgeAwardConsumerTest {
                 "[]",
                 base.replace("\"/badge-service\"", "\"/reward-service\""),
                 base.replace("\"tier\":null,", ""),
+                base.replace("\"tier\":null", "\"tier\":\"\""),
                 base.replace("\"tier\":null", "\"tier\":\"BAD_TIER\""),
                 base.replace("\"badgeVisibility\":\"PUBLIC\"", "\"badgeVisibility\":\"PRIVATE\""),
                 base.replace("\"awardSequence\":1", "\"awardSequence\":0"),
+                base.replace("\"awardSequence\":1", "\"awardSequence\":9223372036854775808"),
                 base.replace("\"ADMIN_GRANT\"", "\"UNKNOWN_SOURCE\""),
                 base.replace("2026-12-14T08:00:00Z", "2026-12-14T08:00:00+09:00"),
             )

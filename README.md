@@ -13,8 +13,11 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 `application/merge-patch+json`과 선택적 `If-Match`를 받는다. 대표 배지 장착은
 `badge.award.events`의 `badge.award.granted.v1`(`source=/badge-service`, `partitionkey=awardId`)
 소유권 Read Model로 검증하며, 1슬롯 정규화 API(`GET`/`PATCH /api/v1/profiles/me/equipment`,
-`awardId` 참조)와 기존 `representativeBadgeId` 호환 경로(`awardId` 우선, `badgeId` 입력 시
-최신 활성 `awardId` 해석)를 함께 제공한다. 소유하지 않은 배지 장착은 `409 USER_REPRESENTATIVE_BADGE_NOT_OWNED`,
+`awardId` 참조)와 기존 `PATCH /api/v1/profiles/me`의 `representativeBadgeId` 호환 경로를 함께 제공한다.
+`representativeBadgeId` 호환 경로는 사용자의 활성 `awardId`를 우선 수락하며, 일치하는 `awardId`가 없으면
+해당 `badgeId`의 활성 지급 중 최신 건(`award_sequence DESC, granted_at DESC, award_id DESC`)으로 해석해
+0번 슬롯에 장착한다. 응답의 `representativeBadgeId`는 0번 슬롯의 `badgeId`를, `equipment.badgeSlots[0]`은
+`awardId`와 `badgeId`를 함께 반환한다. 소유하지 않은 배지 장착은 `409 USER_REPRESENTATIVE_BADGE_NOT_OWNED`,
 2번째 슬롯 요청은 `409 USER_BADGE_SLOT_LIMIT_EXCEEDED`를 반환한다. 토큰 즉시 폐기 검증 전에는
 이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
 

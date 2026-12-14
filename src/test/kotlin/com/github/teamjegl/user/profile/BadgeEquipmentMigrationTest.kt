@@ -43,6 +43,7 @@ class BadgeEquipmentMigrationTest {
         Flyway
             .configure()
             .dataSource(dataSource)
+            .target("7")
             .load()
             .migrate()
 
@@ -101,26 +102,19 @@ class BadgeEquipmentMigrationTest {
         val award1 = newProfileId()
         val award2 = newProfileId()
         val badgeId = newProfileId()
-        val sourceId = newProfileId()
-        for ((index, awardId) in listOf(award1, award2).withIndex()) {
+        val longTier = "tier-" + "a".repeat(65)
+        val largeSeq = Int.MAX_VALUE.toLong() + 1L
+        jdbc.insertOwnershipRow(userId, badgeId, award1, tier = null, sequence = 1L)
+        jdbc.insertOwnershipRow(userId, badgeId, award2, tier = longTier, sequence = largeSeq)
+
+        val persisted =
             jdbc
-                .sql(
-                    """
-                    insert into profile_badge_ownership(
-                        award_id, badge_id, user_id, tier, badge_visibility,
-                        award_sequence, source_type, source_id, status, granted_at
-                    ) values (
-                        :awardId, :badgeId, :userId, null, 'PUBLIC',
-                        :seq, 'ADMIN_GRANT', :sourceId, 'ACTIVE', now()
-                    )
-                    """.trimIndent(),
-                ).param("awardId", awardId)
-                .param("badgeId", badgeId)
-                .param("userId", userId)
-                .param("seq", index + 1)
-                .param("sourceId", sourceId)
-                .update()
-        }
+                .sql("select tier, award_sequence from profile_badge_ownership where award_id = :id")
+                .param("id", award2)
+                .query()
+                .singleRow()
+        assertThat(persisted["tier"]).isEqualTo(longTier)
+        assertThat(persisted["award_sequence"]).isEqualTo(largeSeq)
 
         val equipmentId = newProfileId()
         jdbc
@@ -153,6 +147,32 @@ class BadgeEquipmentMigrationTest {
                 .param("badgeId", newProfileId())
                 .update()
         }.isInstanceOf(DataIntegrityViolationException::class.java)
+    }
+
+    private fun JdbcClient.insertOwnershipRow(
+        userId: UUID,
+        badgeId: UUID,
+        awardId: UUID,
+        tier: String?,
+        sequence: Long,
+    ) {
+        sql(
+            """
+            insert into profile_badge_ownership(
+                award_id, badge_id, user_id, tier, badge_visibility,
+                award_sequence, source_type, source_id, status, granted_at
+            ) values (
+                :awardId, :badgeId, :userId, :tier, 'PUBLIC',
+                :seq, 'ADMIN_GRANT', :sourceId, 'ACTIVE', now()
+            )
+            """.trimIndent(),
+        ).param("awardId", awardId)
+            .param("badgeId", badgeId)
+            .param("userId", userId)
+            .param("tier", tier)
+            .param("seq", sequence)
+            .param("sourceId", newProfileId())
+            .update()
     }
 
     companion object {

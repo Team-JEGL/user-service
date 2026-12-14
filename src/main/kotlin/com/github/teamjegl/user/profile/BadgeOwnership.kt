@@ -21,7 +21,6 @@ internal const val BADGE_AWARD_TOPIC = "badge.award.events"
 private const val BADGE_AWARD_GRANTED = "badge.award.granted.v1"
 private const val BADGE_SERVICE_SOURCE = "/badge-service"
 private const val BADGE_AWARD_SCHEMA = "urn:team-jegl:contracts:badge-service:event:$BADGE_AWARD_GRANTED"
-private const val MAX_TIER_LENGTH = 64
 private val tierPattern = Regex("^[a-z0-9]+(-[a-z0-9]+)*$")
 private val allowedBadgeSourceTypes = setOf("CHALLENGE_COMPLETION", "LEVEL_INCREASE", "ADMIN_GRANT")
 
@@ -48,7 +47,7 @@ data class BadgeAwardGrant(
     val userId: UUID,
     val tier: String?,
     val visibility: BadgeOwnershipVisibility,
-    val awardSequence: Int,
+    val awardSequence: Long,
     val sourceType: String,
     val sourceId: UUID,
     val grantedAt: Instant,
@@ -144,7 +143,7 @@ class BadgeAwardConsumer(
             null
         } else {
             val value = node.takeIf { it.isString }?.asString("") ?: invalidEvent("Invalid tier")
-            if (value.length > MAX_TIER_LENGTH || !tierPattern.matches(value)) invalidEvent("Invalid tier")
+            if (!tierPattern.matches(value)) invalidEvent("Invalid tier")
             value
         }
     }
@@ -154,11 +153,11 @@ class BadgeAwardConsumer(
         return BadgeOwnershipVisibility.entries.find { it.name == value } ?: invalidEvent("Invalid badgeVisibility")
     }
 
-    private fun parseSequence(node: JsonNode): Int {
-        if (!node.isIntegralNumber || !node.canConvertToInt() || node.asInt() < 1) {
+    private fun parseSequence(node: JsonNode): Long {
+        if (!node.isIntegralNumber || !node.canConvertToLong() || node.asLong() < 1L) {
             invalidEvent("Invalid awardSequence")
         }
-        return node.asInt()
+        return node.asLong()
     }
 
     private fun parseSource(

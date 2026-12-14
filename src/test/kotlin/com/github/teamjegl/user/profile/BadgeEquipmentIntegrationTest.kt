@@ -27,9 +27,14 @@ import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.postgresql.PostgreSQLContainer
+import tools.jackson.databind.json.JsonMapper
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @SpringBootTest(
     classes = [UserServiceApplication::class],
@@ -70,6 +75,9 @@ class BadgeEquipmentIntegrationTest {
 
     @Autowired
     private lateinit var mvc: MockMvc
+
+    @Autowired
+    private lateinit var json: JsonMapper
 
     @MockitoBean
     private lateinit var decoder: JwtDecoder
@@ -160,6 +168,173 @@ class BadgeEquipmentIntegrationTest {
             jsonPath("$.equipment.badgeSlots[0].awardId") { value(award2.toString()) }
             jsonPath("$.equipment.badgeSlots[0].badgeId") { value(badgeId.toString()) }
         }
+    }
+
+    @Test
+    fun `legacy representativeBadgeId accepts an active awardId directly`() {
+        val userId = newProfileId()
+        val badgeId = newProfileId()
+        val award1 = newProfileId()
+        val award2 = newProfileId()
+        profiles.create(newProfileId(), userId)
+        consumer.receive(
+            award1.toString(),
+            badgeAwardEvent(BadgeEventFixture(newProfileId(), award1, badgeId, userId, sequence = 1L)),
+        )
+        consumer.receive(
+            award2.toString(),
+            badgeAwardEvent(BadgeEventFixture(newProfileId(), award2, badgeId, userId, sequence = 2L)),
+        )
+        val token = "legacy-award-id-user"
+        stubToken(token, userId.toString(), "user.profile:read user.profile:write")
+
+        // Passing an active awardId equips that exact award rather than defaulting to the latest sequence.
+        patchProfile(token, "*", """{"representativeBadgeId":"$award1"}""").andExpect {
+            status { isOk() }
+            jsonPath("$.representativeBadgeId") { value(badgeId.toString()) }
+            jsonPath("$.equipment.version") { value(1) }
+            jsonPath("$.equipment.badgeSlots[0].awardId") { value(award1.toString()) }
+            jsonPath("$.equipment.badgeSlots[0].badgeId") { value(badgeId.toString()) }
+        }
+    }
+
+    @Test
+    fun `badge awards accept long tiers and 64-bit award sequences end to end`() {
+        val userId = newProfileId()
+        val badgeId = newProfileId()
+        val awardLow = newProfileId()
+        val awardHigh = newProfileId()
+        val longTier = "season-2026-" + "a".repeat(60)
+        val seqLow = Int.MAX_VALUE.toLong() + 1L
+        val seqHigh = Int.MAX_VALUE.toLong() + 2L
+        profiles.create(newProfileId(), userId)
+
+        val eventLow = newProfileId()
+        val eventHigh = newProfileId()
+        sendBadgeEvent(
+            awardLow,
+            badgeAwardEvent(
+                BadgeEventFixture(
+                    eventId = eventLow,
+                    awardId = awardLow,
+                    badgeId = badgeId,
+                    userId = userId,
+                    sequence = seqLow,
+                    tier = longTier,
+                    sourceType = "ADMIN_GRANT",
+                    causationId = null,
+                ),
+            ),
+        )
+        sendBadgeEvent(
+            awardHigh,
+            badgeAwardEvent(
+                BadgeEventFixture(
+                    eventId = eventHigh,
+                    awardId = awardHigh,
+                    badgeId = badgeId,
+                    userId = userId,
+                    sequence = seqHigh,
+                    tier = "$longTier-max",
+                    sourceType = "ADMIN_GRANT",
+                    causationId = null,
+                ),
+            ),
+        )
+        await().atMost(Duration.ofSeconds(30)).untilAsserted {
+            assertThat(badgeInboxCount(eventLow, eventHigh)).isEqualTo(2)
+        }
+        assertThat(ownership.findActiveAward(userId, awardLow)?.tier).isEqualTo(longTier)
+        assertThat(ownership.resolveForRepresentativeBadge(userId, badgeId)?.awardId).isEqualTo(awardHigh)
+    }
+
+    @Test
+    fun `concurrent equipment GET and PATCH always return a matching ETag and body snapshot`() {
+        val userId = newProfileId()
+        val awardA = newProfileId()
+        val awardB = newProfileId()
+        profiles.create(newProfileId(), userId)
+        grantDirect(awardA, newProfileId(), userId)
+        grantDirect(awardB, newProfileId(), userId)
+        val initialRevision = profiles.get(userId).revision
+        val token = "concurrent-equipment-user"
+        stubToken(token, userId.toString(), "user.profile:read user.profile:write")
+
+        val start = CountDownLatch(1)
+        val writerDone = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>()
+        val observedVersions = mutableSetOf<Long>()
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val writer =
+                pool.submit {
+                    runConcurrentStep(start, failure) {
+                        for (step in 1..CONCURRENT_PATCH_ITERATIONS) {
+                            val award = if (step % 2 == 1) awardA else awardB
+                            patchEquipment(token, "*", """{"badgeSlots":[{"slotIndex":0,"awardId":"$award"}]}""")
+                                .andExpect { status { isOk() } }
+                        }
+                    }
+                    writerDone.set(true)
+                }
+            val readers =
+                List(2) {
+                    pool.submit {
+                        runConcurrentStep(start, failure) {
+                            while (!writerDone.get() && failure.get() == null) {
+                                val version = assertEquipmentSnapshot(token, userId, initialRevision, awardA, awardB)
+                                synchronized(observedVersions) { observedVersions.add(version) }
+                            }
+                            assertEquipmentSnapshot(token, userId, initialRevision, awardA, awardB)
+                        }
+                    }
+                }
+            start.countDown()
+            writer.get(30, TimeUnit.SECONDS)
+            readers.forEach { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+        assertThat(failure.get()).isNull()
+        assertThat(observedVersions.size).isGreaterThan(1)
+        assertThat(profiles.getEquipment(userId).equipment.version).isEqualTo(CONCURRENT_PATCH_ITERATIONS.toLong())
+    }
+
+    private fun runConcurrentStep(
+        start: CountDownLatch,
+        failure: AtomicReference<Throwable?>,
+        action: () -> Unit,
+    ) {
+        start.await(10, TimeUnit.SECONDS)
+        runCatching(action).onFailure { failure.compareAndSet(null, it) }
+    }
+
+    private fun assertEquipmentSnapshot(
+        token: String,
+        userId: UUID,
+        initialRevision: Long,
+        awardA: UUID,
+        awardB: UUID,
+    ): Long {
+        val result =
+            mvc
+                .get(MY_EQUIPMENT) { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }
+                .andExpect { status { isOk() } }
+                .andReturn()
+        val etag = requireNotNull(result.response.getHeader(HttpHeaders.ETAG))
+        val revision = etag.removeSurrounding("\"").removePrefix("$userId-").toLong()
+        val body = json.readTree(result.response.contentAsByteArray)
+        val version = body.path("version").asLong()
+        assertThat(revision - initialRevision).isEqualTo(version)
+        val slots = body.path("badgeSlots")
+        if (version == 0L) {
+            assertThat(slots).isEmpty()
+        } else {
+            val expectedAward = if (version % 2L == 1L) awardA else awardB
+            assertThat(slots.size()).isEqualTo(1)
+            assertThat(slots[0].path("awardId").asString()).isEqualTo(expectedAward.toString())
+        }
+        return version
     }
 
     @Test
@@ -450,6 +625,7 @@ class BadgeEquipmentIntegrationTest {
 
     private fun badgeAwardEvent(fixture: BadgeEventFixture): String {
         val causationField = fixture.causationId?.let { """"causationid":"$it",""" }.orEmpty()
+        val tierField = fixture.tier?.let { """"$it"""" } ?: "null"
         return """
             {
               "specversion":"1.0",
@@ -466,7 +642,7 @@ class BadgeEquipmentIntegrationTest {
                 "awardId":"${fixture.awardId}",
                 "badgeId":"${fixture.badgeId}",
                 "userId":"${fixture.userId}",
-                "tier":null,
+                "tier":$tierField,
                 "badgeVisibility":"${fixture.visibility}",
                 "awardSequence":${fixture.sequence},
                 "source":{"type":"${fixture.sourceType}","id":"${newProfileId()}"},
@@ -481,7 +657,8 @@ class BadgeEquipmentIntegrationTest {
         val awardId: UUID,
         val badgeId: UUID,
         val userId: UUID,
-        val sequence: Int = 1,
+        val sequence: Long = 1L,
+        val tier: String? = null,
         val visibility: String = "PUBLIC",
         val sourceType: String = "CHALLENGE_COMPLETION",
         val causationId: UUID? = newProfileId(),
@@ -526,6 +703,8 @@ class BadgeEquipmentIntegrationTest {
     }
 
     companion object {
+        private const val CONCURRENT_PATCH_ITERATIONS = 40
+
         @Container
         @JvmStatic
         val broker = KafkaContainer("apache/kafka-native:3.9.1")

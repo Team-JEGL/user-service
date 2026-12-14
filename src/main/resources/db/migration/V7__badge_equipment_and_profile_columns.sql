@@ -13,9 +13,9 @@ create table profile_badge_ownership (
     award_id uuid primary key,
     badge_id uuid not null,
     user_id uuid not null,
-    tier varchar(64),
+    tier text,
     badge_visibility varchar(16) not null check (badge_visibility in ('PUBLIC', 'HIDDEN')),
-    award_sequence integer not null check (award_sequence >= 1),
+    award_sequence bigint not null check (award_sequence >= 1),
     source_type varchar(32) not null,
     source_id uuid not null,
     status varchar(16) not null default 'ACTIVE'

@@ -2,19 +2,23 @@ package com.github.teamjegl.user.profile
 
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
+import org.springframework.transaction.annotation.Transactional
 import java.util.Base64
 import java.util.UUID
 
 @Service
 class ProfileSearch(
     private val jdbc: JdbcClient,
+    private val equipmentStore: ProfileEquipmentStore,
+    private val viewerRelation: ProfileViewerRelationPort,
 ) {
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun search(
         viewer: UUID,
         query: String,
         limit: Int,
         cursor: String?,
-        imageBaseUrl: String,
     ): ProfileSearchPage {
         if (!nicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
@@ -42,8 +46,14 @@ class ProfileSearch(
                 .list()
         val page = matches.take(limit)
         val hasNext = matches.size > limit
+        val equipmentByUser = equipmentStore.loadByUserIds(page.map { it.profile.userId })
         return ProfileSearchPage(
-            page.map { it.profile.publicView(viewer, imageBaseUrl) },
+            page.map { match ->
+                val equipment = equipmentByUser[match.profile.userId] ?: ProfileEquipment()
+                val profile = match.profile.copy(equipment = equipment)
+                val follower = profile.userId != viewer && viewerRelation.isFollower(profile.userId, viewer)
+                profile.publicView(viewer, follower)
+            },
             page.lastOrNull()?.takeIf { hasNext }?.let { encode(query, it) },
             hasNext,
         )

@@ -1,0 +1,535 @@
+openapi: 3.0.3
+info:
+  title: User Service Profile Equipment, Privacy, and Public Profile Card
+  version: 1.0.0
+  description: >-
+    Canonical contract for badge and title equipment (1 slot each, referenced by awardId),
+    profile field visibility including representativeBadge, and the public profile card
+    returned by direct lookup and search. Both HUMAN and AI actors use this exact contract.
+paths:
+  /api/v1/profiles/me/equipment:
+    get:
+      operationId: getOwnProfileEquipment
+      summary: Read the authenticated user's equipped badge slots and equipped title
+      description: >-
+        Requires user.profile:read. ETag and body are read from a single PostgreSQL
+        REPEATABLE READ snapshot.
+      security:
+        - userBearer: []
+      responses:
+        "200":
+          description: Current equipment snapshot
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEquipment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: patchOwnProfileEquipment
+      summary: Equip or unequip badge slots and/or one title (referenced by awardId)
+      description: >-
+        Requires user.profile:write. Accepts RFC 7396 JSON Merge Patch with optional If-Match.
+        Both badgeSlots and equippedTitleAwardId require active awardIds owned by the subject
+        in the local ownership Read Models (profile_badge_ownership / profile_title_ownership).
+        Set equippedTitleAwardId to null to unequip the title.
+      security:
+        - userBearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: "#/components/schemas/ProfileEquipmentPatch"
+      responses:
+        "200":
+          description: Updated equipment snapshot
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEquipment"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            Ownership or slot conflict (USER_TITLE_NOT_OWNED,
+            USER_REPRESENTATIVE_BADGE_NOT_OWNED, USER_BADGE_SLOT_LIMIT_EXCEEDED,
+            or USER_BADGE_DUPLICATE_EQUIPPED)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+  /api/v1/profiles/{userId}:
+    get:
+      operationId: getPublicProfileCard
+      summary: Read a user's public profile card
+      description: >-
+        Requires user.profile.public:read. Respects field visibility settings (including
+        representativeBadge) and hidden-badge rules (U-04). Equipped title is shown independently
+        and drives subtitle text style only (U-01); Hero/card theme comes exclusively from the
+        visible representative badge. imageUrl is returned as a unified relative path.
+      security:
+        - userBearer: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidV7"
+      responses:
+        "200":
+          description: Public profile card
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicProfileCard"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/profiles:
+    get:
+      operationId: searchPublicProfiles
+      summary: Search public profile cards by nickname prefix
+      description: Requires user.profile.public:read. Returns items using PublicProfileCard.
+      security:
+        - userBearer: []
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 2
+            maxLength: 20
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Search page of public profile cards
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileSearchPage"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  /api/v1/profiles/me/privacy:
+    get:
+      operationId: getOwnProfilePrivacy
+      summary: Read the authenticated user's privacy settings
+      description: Requires user.privacy:read.
+      security:
+        - userBearer: []
+      responses:
+        "200":
+          description: Current privacy settings
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfilePrivacy"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: patchOwnProfilePrivacy
+      summary: Update profile field visibility (including representativeBadge) and searchability
+      description: Requires user.privacy:write. Accepts application/merge-patch+json and optional If-Match.
+      security:
+        - userBearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: "#/components/schemas/ProfilePrivacyPatch"
+      responses:
+        "200":
+          description: Updated privacy settings
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfilePrivacy"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+components:
+  securitySchemes:
+    userBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    ValidationFailed:
+      description: Request payload or parameter failed validation
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Unauthorized:
+      description: Missing or invalid user access token
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Forbidden:
+      description: Insufficient token scope
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    NotFound:
+      description: User profile not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    PreconditionFailed:
+      description: If-Match ETag did not match the current profile revision
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+  schemas:
+    UuidV7:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    NullableUuidV7:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      nullable: true
+    ActorKind:
+      type: string
+      enum: [HUMAN, AI]
+    Visibility:
+      type: string
+      enum: [PUBLIC, FOLLOWERS, PRIVATE]
+    ProfileThemeSource:
+      type: string
+      enum: [DEFAULT, REPRESENTATIVE_BADGE]
+    EquippedBadgeSlot:
+      type: object
+      required: [slotIndex, awardId, badgeId]
+      properties:
+        slotIndex:
+          type: integer
+          minimum: 0
+          maximum: 0
+        awardId:
+          $ref: "#/components/schemas/UuidV7"
+        badgeId:
+          $ref: "#/components/schemas/UuidV7"
+    EquippedTitle:
+      type: object
+      required: [awardId, titleId]
+      properties:
+        awardId:
+          $ref: "#/components/schemas/UuidV7"
+        titleId:
+          $ref: "#/components/schemas/UuidV7"
+    NullableEquippedTitle:
+      type: object
+      nullable: true
+      required: [awardId, titleId]
+      properties:
+        awardId:
+          $ref: "#/components/schemas/UuidV7"
+        titleId:
+          $ref: "#/components/schemas/UuidV7"
+    ProfileEquipment:
+      type: object
+      required: [version, badgeSlotCount, primarySlotIndex, badgeSlots, equippedTitle]
+      properties:
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+        badgeSlotCount:
+          type: integer
+          enum: [1]
+        primarySlotIndex:
+          type: integer
+          enum: [0]
+        badgeSlots:
+          type: array
+          maxItems: 1
+          items:
+            $ref: "#/components/schemas/EquippedBadgeSlot"
+        equippedTitle:
+          $ref: "#/components/schemas/NullableEquippedTitle"
+    PublicProfileEquipment:
+      type: object
+      description: >-
+        Public profile card equipment projection. Intentionally omits the internal equipment
+        version counter so private/hidden badge changes do not leak to other viewers.
+      required: [badgeSlotCount, primarySlotIndex, badgeSlots, equippedTitle]
+      properties:
+        badgeSlotCount:
+          type: integer
+          enum: [1]
+        primarySlotIndex:
+          type: integer
+          enum: [0]
+        badgeSlots:
+          type: array
+          maxItems: 1
+          items:
+            $ref: "#/components/schemas/EquippedBadgeSlot"
+        equippedTitle:
+          $ref: "#/components/schemas/NullableEquippedTitle"
+    ProfileEquipmentPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        badgeSlots:
+          type: array
+          items:
+            type: object
+            required: [slotIndex, awardId]
+            additionalProperties: false
+            properties:
+              slotIndex:
+                type: integer
+                minimum: 0
+              awardId:
+                $ref: "#/components/schemas/UuidV7"
+        equippedTitleAwardId:
+          $ref: "#/components/schemas/NullableUuidV7"
+    ProfileAppearance:
+      type: object
+      required:
+        - themeSource
+        - themeBadgeAwardId
+        - themeBadgeId
+        - titleStyleAwardId
+        - titleStyleTitleId
+      properties:
+        themeSource:
+          $ref: "#/components/schemas/ProfileThemeSource"
+        themeBadgeAwardId:
+          $ref: "#/components/schemas/NullableUuidV7"
+        themeBadgeId:
+          $ref: "#/components/schemas/NullableUuidV7"
+        titleStyleAwardId:
+          $ref: "#/components/schemas/NullableUuidV7"
+        titleStyleTitleId:
+          $ref: "#/components/schemas/NullableUuidV7"
+    Growth:
+      type: object
+      required: [level, totalExperience]
+      properties:
+        level:
+          type: integer
+          minimum: 0
+        totalExperience:
+          type: integer
+          format: int64
+          minimum: 0
+    PublicProfileCard:
+      type: object
+      required: [userId, actorKind, equipment, appearance]
+      properties:
+        userId:
+          $ref: "#/components/schemas/UuidV7"
+        actorKind:
+          $ref: "#/components/schemas/ActorKind"
+        nickname:
+          type: string
+        imageUrl:
+          type: string
+          nullable: true
+          description: Unified relative path (/api/v1/profiles/{userId}/image) or null when unset.
+        bio:
+          type: string
+          nullable: true
+        level:
+          type: integer
+          minimum: 0
+        growth:
+          $ref: "#/components/schemas/Growth"
+        representativeBadgeId:
+          $ref: "#/components/schemas/NullableUuidV7"
+        equipment:
+          $ref: "#/components/schemas/PublicProfileEquipment"
+        appearance:
+          $ref: "#/components/schemas/ProfileAppearance"
+    ProfileSearchPage:
+      type: object
+      required: [items, nextCursor, hasNext]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicProfileCard"
+        nextCursor:
+          type: string
+          nullable: true
+        hasNext:
+          type: boolean
+    ProfileFieldVisibility:
+      type: object
+      required: [nickname, image, bio, level, representativeBadge]
+      properties:
+        nickname:
+          $ref: "#/components/schemas/Visibility"
+        image:
+          $ref: "#/components/schemas/Visibility"
+        bio:
+          $ref: "#/components/schemas/Visibility"
+        level:
+          $ref: "#/components/schemas/Visibility"
+        representativeBadge:
+          $ref: "#/components/schemas/Visibility"
+    ProfilePrivacy:
+      type: object
+      required: [fields, searchable, updatedAt]
+      properties:
+        fields:
+          $ref: "#/components/schemas/ProfileFieldVisibility"
+        searchable:
+          type: boolean
+        updatedAt:
+          type: string
+          format: date-time
+    ProfilePrivacyPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        fields:
+          type: object
+          minProperties: 1
+          additionalProperties: false
+          properties:
+            nickname:
+              $ref: "#/components/schemas/Visibility"
+            image:
+              $ref: "#/components/schemas/Visibility"
+            bio:
+              $ref: "#/components/schemas/Visibility"
+            level:
+              $ref: "#/components/schemas/Visibility"
+            representativeBadge:
+              $ref: "#/components/schemas/Visibility"
+        searchable:
+          type: boolean
+    ProblemDetail:
+      type: object
+      required: [type, title, status, instance, code, traceId]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        instance:
+          type: string
+        code:
+          type: string
+        traceId:
+          type: string

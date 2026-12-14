@@ -16,6 +16,8 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import tools.jackson.databind.JsonNode
+import java.sql.ResultSet
+import java.sql.Types
 import java.util.UUID
 
 internal const val MY_EQUIPMENT = "$MY_PROFILE/equipment"
@@ -32,16 +34,74 @@ data class EquippedBadgeSlot(
     fun visibleTo(owner: Boolean): Boolean = owner || badgeVisibility == BadgeOwnershipVisibility.PUBLIC
 }
 
+data class EquippedTitle(
+    val awardId: UUID,
+    val titleId: UUID,
+)
+
+enum class ProfileThemeSource {
+    DEFAULT,
+    REPRESENTATIVE_BADGE,
+}
+
+/**
+ * Appearance references derived from visible equipment per U-01 (D-V41-33) and U-04 (D-V41-36).
+ * Hero/card theme is driven exclusively by the visible representative badge; equipped title drives
+ * nickname subtitle text style only and never overrides the theme source.
+ */
+data class ProfileAppearance(
+    val themeSource: ProfileThemeSource,
+    val themeBadgeAwardId: UUID?,
+    val themeBadgeId: UUID?,
+    val titleStyleAwardId: UUID?,
+    val titleStyleTitleId: UUID?,
+)
+
+data class PublicProfileEquipment(
+    val badgeSlotCount: Int = DEFAULT_BADGE_SLOT_COUNT,
+    val primarySlotIndex: Int = PRIMARY_BADGE_SLOT_INDEX,
+    val badgeSlots: List<EquippedBadgeSlot> = emptyList(),
+    val equippedTitle: EquippedTitle? = null,
+)
+
 data class ProfileEquipment(
     val version: Long = 0,
     val badgeSlotCount: Int = DEFAULT_BADGE_SLOT_COUNT,
     val primarySlotIndex: Int = PRIMARY_BADGE_SLOT_INDEX,
     val badgeSlots: List<EquippedBadgeSlot> = emptyList(),
+    val equippedTitle: EquippedTitle? = null,
 ) {
     fun primarySlot(): EquippedBadgeSlot? = badgeSlots.firstOrNull { it.slotIndex == primarySlotIndex }
 
-    fun visibleTo(owner: Boolean): ProfileEquipment =
-        if (owner) this else copy(badgeSlots = badgeSlots.filter { it.visibleTo(owner = false) })
+    fun visibleTo(
+        owner: Boolean,
+        includeBadges: Boolean = true,
+    ): ProfileEquipment =
+        when {
+            owner -> this
+            !includeBadges -> copy(badgeSlots = emptyList())
+            else -> copy(badgeSlots = badgeSlots.filter { it.visibleTo(owner = false) })
+        }
+
+    fun publicCardEquipment(): PublicProfileEquipment =
+        PublicProfileEquipment(
+            badgeSlotCount = badgeSlotCount,
+            primarySlotIndex = primarySlotIndex,
+            badgeSlots = badgeSlots,
+            equippedTitle = equippedTitle,
+        )
+
+    fun appearance(): ProfileAppearance {
+        val primary = primarySlot()
+        return ProfileAppearance(
+            themeSource =
+                if (primary != null) ProfileThemeSource.REPRESENTATIVE_BADGE else ProfileThemeSource.DEFAULT,
+            themeBadgeAwardId = primary?.awardId,
+            themeBadgeId = primary?.badgeId,
+            titleStyleAwardId = equippedTitle?.awardId,
+            titleStyleTitleId = equippedTitle?.titleId,
+        )
+    }
 }
 
 data class ProfileEquipmentSnapshot(
@@ -57,18 +117,63 @@ data class BadgeSlotSelection(
     val awardId: UUID,
 )
 
+sealed interface EquipmentTitlePatch {
+    data object Unchanged : EquipmentTitlePatch
+
+    data object Clear : EquipmentTitlePatch
+
+    data class Equip(
+        val awardId: UUID,
+    ) : EquipmentTitlePatch
+}
+
+data class EquipmentPatchRequest(
+    val badgeSlots: List<BadgeSlotSelection>? = null,
+    val title: EquipmentTitlePatch = EquipmentTitlePatch.Unchanged,
+)
+
 internal object EquipmentPatch {
-    private val rootFields = setOf("badgeSlots")
+    private val rootFields = setOf("badgeSlots", "equippedTitleAwardId")
     private val slotFields = setOf("slotIndex", "awardId")
 
-    fun parse(body: JsonNode): List<BadgeSlotSelection> {
+    fun parse(body: JsonNode): EquipmentPatchRequest {
         if (!body.isObject || body.isEmpty || body.propertyNames().any { it !in rootFields }) invalid()
-        val slotsNode = body.get("badgeSlots")
+        val badgeSlots =
+            if (body.has("badgeSlots")) {
+                parseBadgeSlots(body.get("badgeSlots"))
+            } else {
+                null
+            }
+        val title =
+            if (body.has("equippedTitleAwardId")) {
+                parseTitle(body.get("equippedTitleAwardId"))
+            } else {
+                EquipmentTitlePatch.Unchanged
+            }
+        return EquipmentPatchRequest(badgeSlots = badgeSlots, title = title)
+    }
+
+    private fun parseBadgeSlots(slotsNode: JsonNode?): List<BadgeSlotSelection> {
         if (slotsNode == null || !slotsNode.isArray) invalid("/badgeSlots")
         val selections = slotsNode.mapIndexed(::parseSlot)
         if (selections.map { it.slotIndex }.distinct().size != selections.size) invalid("/badgeSlots")
         return selections.sortedBy { it.slotIndex }
     }
+
+    private fun parseTitle(node: JsonNode?): EquipmentTitlePatch =
+        when {
+            node == null || node.isNull -> {
+                EquipmentTitlePatch.Clear
+            }
+
+            node.isString && uuid7.matches(node.asString("")) -> {
+                EquipmentTitlePatch.Equip(UUID.fromString(node.asString("")))
+            }
+
+            else -> {
+                invalid("/equippedTitleAwardId")
+            }
+        }
 
     private fun parseSlot(
         index: Int,
@@ -93,6 +198,7 @@ internal object EquipmentPatch {
 class ProfileEquipmentStore(
     private val jdbc: JdbcClient,
     private val ownership: BadgeOwnership,
+    private val titleOwnership: TitleOwnership,
 ) {
     fun load(userId: UUID): ProfileEquipment = loadSnapshot(userId).equipment
 
@@ -102,10 +208,14 @@ class ProfileEquipmentStore(
                 .sql(
                     """
                     select
+                        p.user_id,
                         p.revision,
                         e.version as equipment_version,
                         e.badge_slot_count,
                         e.primary_slot_index,
+                        e.equipped_title_award_id,
+                        e.equipped_title_id,
+                        t.status as title_status,
                         s.slot_index,
                         s.award_id,
                         s.badge_id,
@@ -113,6 +223,8 @@ class ProfileEquipmentStore(
                     from profile p
                     left join profile_equipment e
                         on e.user_id = p.user_id and e.scope_kind = :scope
+                    left join profile_title_ownership t
+                        on t.award_id = e.equipped_title_award_id and t.status = 'ACTIVE'
                     left join profile_badge_slot s
                         on s.equipment_id = e.equipment_id
                     left join profile_badge_ownership o
@@ -122,48 +234,74 @@ class ProfileEquipmentStore(
                     """.trimIndent(),
                 ).param("userId", userId)
                 .param("scope", GLOBAL_SCOPE)
-                .query { rs, _ ->
-                    EquipmentSnapshotRow(
-                        revision = rs.getLong("revision"),
-                        equipmentVersion = rs.getObject("equipment_version", Long::class.javaObjectType),
-                        badgeSlotCount = rs.getObject("badge_slot_count", Int::class.javaObjectType),
-                        primarySlotIndex = rs.getObject("primary_slot_index", Int::class.javaObjectType),
-                        slotIndex = rs.getObject("slot_index", Int::class.javaObjectType),
-                        awardId = rs.getObject("award_id", UUID::class.java),
-                        badgeId = rs.getObject("badge_id", UUID::class.java),
-                        badgeVisibility = rs.getString("badge_visibility")?.let(BadgeOwnershipVisibility::valueOf),
-                    )
-                }.list()
+                .query { rs, _ -> rs.toEquipmentSnapshotRow() }
+                .list()
         val first = rows.firstOrNull() ?: throw ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND")
-        val slots = rows.mapNotNull { it.toSlotOrNull() }
-        val equipment =
-            ProfileEquipment(
-                version = first.equipmentVersion ?: 0L,
-                badgeSlotCount = first.badgeSlotCount ?: DEFAULT_BADGE_SLOT_COUNT,
-                primarySlotIndex = first.primarySlotIndex ?: PRIMARY_BADGE_SLOT_INDEX,
-                badgeSlots = slots,
-            )
-        return ProfileEquipmentSnapshot(userId, first.revision, equipment)
+        return ProfileEquipmentSnapshot(userId, first.revision, rows.toProfileEquipment())
+    }
+
+    fun loadByUserIds(userIds: Collection<UUID>): Map<UUID, ProfileEquipment> {
+        if (userIds.isEmpty()) return emptyMap()
+        val rows =
+            jdbc
+                .sql(
+                    """
+                    select
+                        p.user_id,
+                        p.revision,
+                        e.version as equipment_version,
+                        e.badge_slot_count,
+                        e.primary_slot_index,
+                        e.equipped_title_award_id,
+                        e.equipped_title_id,
+                        t.status as title_status,
+                        s.slot_index,
+                        s.award_id,
+                        s.badge_id,
+                        o.badge_visibility
+                    from profile p
+                    left join profile_equipment e
+                        on e.user_id = p.user_id and e.scope_kind = :scope
+                    left join profile_title_ownership t
+                        on t.award_id = e.equipped_title_award_id and t.status = 'ACTIVE'
+                    left join profile_badge_slot s
+                        on s.equipment_id = e.equipment_id
+                    left join profile_badge_ownership o
+                        on o.award_id = s.award_id and o.status = 'ACTIVE'
+                    where p.user_id in (:userIds)
+                    order by p.user_id, s.slot_index
+                    """.trimIndent(),
+                ).param("userIds", userIds)
+                .param("scope", GLOBAL_SCOPE)
+                .query { rs, _ -> rs.toEquipmentSnapshotRow() }
+                .list()
+        return rows.groupBy { it.userId }.mapValues { (_, group) -> group.toProfileEquipment() }
     }
 
     fun activeBadgeCount(userId: UUID): Int = ownership.countActive(userId)
 
-    fun replaceBadgeSlots(
+    fun applyPatch(
         userId: UUID,
-        selections: List<BadgeSlotSelection>,
+        request: EquipmentPatchRequest,
     ): Boolean {
         val header = ensureLocked(userId)
-        if (selections.size > header.badgeSlotCount || selections.any { it.slotIndex >= header.badgeSlotCount }) {
-            throw ProfileProblem(HttpStatus.CONFLICT, "USER_BADGE_SLOT_LIMIT_EXCEEDED")
-        }
-        val resolved =
-            selections.map { selection ->
-                val owned =
-                    ownership.findActiveAward(userId, selection.awardId)
-                        ?: throw ProfileProblem(HttpStatus.CONFLICT, "USER_REPRESENTATIVE_BADGE_NOT_OWNED")
-                selection.slotIndex to owned
+        val resolvedBadges = request.badgeSlots?.let { resolveBadges(userId, header, it) }
+        val resolvedTitle =
+            when (val title = request.title) {
+                EquipmentTitlePatch.Unchanged, EquipmentTitlePatch.Clear -> {
+                    null
+                }
+
+                is EquipmentTitlePatch.Equip -> {
+                    titleOwnership.findActiveAward(userId, title.awardId)
+                        ?: conflict("USER_TITLE_NOT_OWNED")
+                }
             }
-        return applySlots(header.equipmentId, resolved)
+        val badgesChanged = resolvedBadges != null && replaceSlots(header.equipmentId, resolvedBadges)
+        val titleChanged = jdbc.applyTitlePatch(header, request.title, resolvedTitle)
+        if (!badgesChanged && !titleChanged) return false
+        jdbc.bumpEquipmentVersion(header.equipmentId)
+        return true
     }
 
     fun equipRepresentativeBadge(
@@ -172,9 +310,11 @@ class ProfileEquipmentStore(
     ): Boolean {
         val award =
             ownership.resolveForRepresentativeBadge(userId, candidateId)
-                ?: throw ProfileProblem(HttpStatus.CONFLICT, "USER_REPRESENTATIVE_BADGE_NOT_OWNED")
+                ?: conflict("USER_REPRESENTATIVE_BADGE_NOT_OWNED")
         val header = ensureLocked(userId)
-        return applySlots(header.equipmentId, listOf(header.primarySlotIndex to award))
+        val changed = replaceSlots(header.equipmentId, listOf(header.primarySlotIndex to award))
+        if (changed) jdbc.bumpEquipmentVersion(header.equipmentId)
+        return changed
     }
 
     fun clearPrimarySlot(userId: UUID): Boolean {
@@ -190,18 +330,36 @@ class ProfileEquipmentStore(
                 .param("slotIndex", header.primarySlotIndex)
                 .update()
         if (removed == 0) return false
-        bumpVersion(header.equipmentId)
+        jdbc.bumpEquipmentVersion(header.equipmentId)
         return true
     }
 
-    private fun applySlots(
+    private fun resolveBadges(
+        userId: UUID,
+        header: EquipmentHeader,
+        selections: List<BadgeSlotSelection>,
+    ): List<Pair<Int, OwnedBadgeAward>> {
+        if (selections.size > header.badgeSlotCount || selections.any { it.slotIndex >= header.badgeSlotCount }) {
+            conflict("USER_BADGE_SLOT_LIMIT_EXCEEDED")
+        }
+        val resolved =
+            selections.map { selection ->
+                val owned =
+                    ownership.findActiveAward(userId, selection.awardId)
+                        ?: conflict("USER_REPRESENTATIVE_BADGE_NOT_OWNED")
+                selection.slotIndex to owned
+            }
+        if (resolved.map { it.second.badgeId }.distinct().size != resolved.size) {
+            conflict("USER_BADGE_DUPLICATE_EQUIPPED")
+        }
+        return resolved
+    }
+
+    private fun replaceSlots(
         equipmentId: UUID,
         resolved: List<Pair<Int, OwnedBadgeAward>>,
     ): Boolean {
-        if (resolved.map { it.second.badgeId }.distinct().size != resolved.size) {
-            throw ProfileProblem(HttpStatus.CONFLICT, "USER_BADGE_DUPLICATE_EQUIPPED")
-        }
-        val current = loadSlots(equipmentId).map { it.slotIndex to it.awardId }
+        val current = jdbc.loadActiveBadgeSlots(equipmentId).map { it.slotIndex to it.awardId }
         val target = resolved.map { it.first to it.second.awardId }
         if (current == target) return false
 
@@ -222,7 +380,6 @@ class ProfileEquipmentStore(
                 .param("badgeId", owned.badgeId)
                 .update()
         }
-        bumpVersion(equipmentId)
         return true
     }
 
@@ -241,7 +398,8 @@ class ProfileEquipmentStore(
         return jdbc
             .sql(
                 """
-                select equipment_id, version, badge_slot_count, primary_slot_index
+                select equipment_id, version, badge_slot_count, primary_slot_index,
+                    equipped_title_award_id, equipped_title_id
                 from profile_equipment
                 where user_id = :userId and scope_kind = :scope
                 for update
@@ -254,70 +412,138 @@ class ProfileEquipmentStore(
                     version = rs.getLong("version"),
                     badgeSlotCount = rs.getInt("badge_slot_count"),
                     primarySlotIndex = rs.getInt("primary_slot_index"),
+                    equippedTitleAwardId = rs.getObject("equipped_title_award_id", UUID::class.java),
+                    equippedTitleId = rs.getObject("equipped_title_id", UUID::class.java),
                 )
             }.single()
     }
+}
 
-    private fun loadSlots(equipmentId: UUID): List<EquippedBadgeSlot> =
-        jdbc
-            .sql(
-                """
-                select s.slot_index, s.award_id, s.badge_id, o.badge_visibility
-                from profile_badge_slot s
-                join profile_badge_ownership o on o.award_id = s.award_id
-                where s.equipment_id = :equipmentId and o.status = 'ACTIVE'
-                order by s.slot_index
-                """.trimIndent(),
-            ).param("equipmentId", equipmentId)
-            .query { rs, _ ->
-                EquippedBadgeSlot(
-                    slotIndex = rs.getInt("slot_index"),
-                    awardId = rs.getObject("award_id", UUID::class.java),
-                    badgeId = rs.getObject("badge_id", UUID::class.java),
-                    badgeVisibility = BadgeOwnershipVisibility.valueOf(rs.getString("badge_visibility")),
-                )
-            }.list()
+private data class EquipmentHeader(
+    val equipmentId: UUID,
+    val version: Long,
+    val badgeSlotCount: Int,
+    val primarySlotIndex: Int,
+    val equippedTitleAwardId: UUID?,
+    val equippedTitleId: UUID?,
+)
 
-    private fun bumpVersion(equipmentId: UUID) {
-        jdbc
-            .sql(
-                """
-                update profile_equipment
-                set version = version + 1, updated_at = clock_timestamp()
-                where equipment_id = :equipmentId
-                """.trimIndent(),
-            ).param("equipmentId", equipmentId)
+private fun JdbcClient.applyTitlePatch(
+    header: EquipmentHeader,
+    patch: EquipmentTitlePatch,
+    owned: OwnedTitleAward?,
+): Boolean {
+    val targetAwardId = owned?.awardId
+    val targetTitleId = owned?.titleId
+    val changed =
+        patch != EquipmentTitlePatch.Unchanged &&
+            (header.equippedTitleAwardId != targetAwardId || header.equippedTitleId != targetTitleId)
+    if (changed) {
+        sql(
+            """
+            update profile_equipment
+            set equipped_title_award_id = :awardId,
+                equipped_title_id = :titleId
+            where equipment_id = :equipmentId
+            """.trimIndent(),
+        ).param("awardId", targetAwardId, Types.OTHER)
+            .param("titleId", targetTitleId, Types.OTHER)
+            .param("equipmentId", header.equipmentId)
             .update()
     }
-
-    private data class EquipmentHeader(
-        val equipmentId: UUID,
-        val version: Long,
-        val badgeSlotCount: Int,
-        val primarySlotIndex: Int,
-    )
-
-    private data class EquipmentSnapshotRow(
-        val revision: Long,
-        val equipmentVersion: Long?,
-        val badgeSlotCount: Int?,
-        val primarySlotIndex: Int?,
-        val slotIndex: Int?,
-        val awardId: UUID?,
-        val badgeId: UUID?,
-        val badgeVisibility: BadgeOwnershipVisibility?,
-    ) {
-        fun toSlotOrNull(): EquippedBadgeSlot? =
-            badgeVisibility?.let { visibility ->
-                EquippedBadgeSlot(
-                    slotIndex = requireNotNull(slotIndex),
-                    awardId = requireNotNull(awardId),
-                    badgeId = requireNotNull(badgeId),
-                    badgeVisibility = visibility,
-                )
-            }
-    }
+    return changed
 }
+
+private fun JdbcClient.loadActiveBadgeSlots(equipmentId: UUID): List<EquippedBadgeSlot> =
+    sql(
+        """
+        select s.slot_index, s.award_id, s.badge_id, o.badge_visibility
+        from profile_badge_slot s
+        join profile_badge_ownership o on o.award_id = s.award_id
+        where s.equipment_id = :equipmentId and o.status = 'ACTIVE'
+        order by s.slot_index
+        """.trimIndent(),
+    ).param("equipmentId", equipmentId)
+        .query { rs, _ ->
+            EquippedBadgeSlot(
+                slotIndex = rs.getInt("slot_index"),
+                awardId = rs.getObject("award_id", UUID::class.java),
+                badgeId = rs.getObject("badge_id", UUID::class.java),
+                badgeVisibility = BadgeOwnershipVisibility.valueOf(rs.getString("badge_visibility")),
+            )
+        }.list()
+
+private fun JdbcClient.bumpEquipmentVersion(equipmentId: UUID) {
+    sql(
+        """
+        update profile_equipment
+        set version = version + 1, updated_at = clock_timestamp()
+        where equipment_id = :equipmentId
+        """.trimIndent(),
+    ).param("equipmentId", equipmentId)
+        .update()
+}
+
+private fun conflict(code: String): Nothing = throw ProfileProblem(HttpStatus.CONFLICT, code)
+
+private data class EquipmentSnapshotRow(
+    val userId: UUID,
+    val revision: Long,
+    val equipmentVersion: Long?,
+    val badgeSlotCount: Int?,
+    val primarySlotIndex: Int?,
+    val equippedTitleAwardId: UUID?,
+    val equippedTitleId: UUID?,
+    val titleStatus: TitleOwnershipStatus?,
+    val slotIndex: Int?,
+    val awardId: UUID?,
+    val badgeId: UUID?,
+    val badgeVisibility: BadgeOwnershipVisibility?,
+) {
+    fun toSlotOrNull(): EquippedBadgeSlot? =
+        badgeVisibility?.let { visibility ->
+            EquippedBadgeSlot(
+                slotIndex = requireNotNull(slotIndex),
+                awardId = requireNotNull(awardId),
+                badgeId = requireNotNull(badgeId),
+                badgeVisibility = visibility,
+            )
+        }
+
+    fun toTitleOrNull(): EquippedTitle? =
+        if (titleStatus == TitleOwnershipStatus.ACTIVE && equippedTitleAwardId != null && equippedTitleId != null) {
+            EquippedTitle(equippedTitleAwardId, equippedTitleId)
+        } else {
+            null
+        }
+}
+
+private fun List<EquipmentSnapshotRow>.toProfileEquipment(): ProfileEquipment {
+    val first = first()
+    return ProfileEquipment(
+        version = first.equipmentVersion ?: 0L,
+        badgeSlotCount = first.badgeSlotCount ?: DEFAULT_BADGE_SLOT_COUNT,
+        primarySlotIndex = first.primarySlotIndex ?: PRIMARY_BADGE_SLOT_INDEX,
+        badgeSlots = mapNotNull { it.toSlotOrNull() },
+        equippedTitle = first.toTitleOrNull(),
+    )
+}
+
+private fun ResultSet.toEquipmentSnapshotRow(): EquipmentSnapshotRow =
+    EquipmentSnapshotRow(
+        userId = getObject("user_id", UUID::class.java),
+        revision = getLong("revision"),
+        equipmentVersion = getObject("equipment_version", Long::class.javaObjectType),
+        badgeSlotCount = getObject("badge_slot_count", Int::class.javaObjectType),
+        primarySlotIndex = getObject("primary_slot_index", Int::class.javaObjectType),
+        equippedTitleAwardId = getObject("equipped_title_award_id", UUID::class.java),
+        equippedTitleId = getObject("equipped_title_id", UUID::class.java),
+        titleStatus = getString("title_status")?.let(TitleOwnershipStatus::valueOf),
+        slotIndex = getObject("slot_index", Int::class.javaObjectType),
+        awardId = getObject("award_id", UUID::class.java),
+        badgeId = getObject("badge_id", UUID::class.java),
+        badgeVisibility = getString("badge_visibility")?.let(BadgeOwnershipVisibility::valueOf),
+    )
 
 @RestController
 @RequestMapping(MY_EQUIPMENT)

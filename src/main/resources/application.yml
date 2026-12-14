@@ -30,3 +30,8 @@ storage:
     max-bytes: 5242880
     formats: JPEG,PNG,WEBP
     presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}
+user:
+  channel-profile:
+    space-access:
+      provider: ${USER_CHANNEL_SPACE_ACCESS_PROVIDER:fail-closed}
+    scoped-equipment-enabled: ${USER_CHANNEL_SCOPED_EQUIPMENT_ENABLED:false}

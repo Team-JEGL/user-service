@@ -58,14 +58,22 @@ class ProfileSecurity {
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
                 it.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                it.requestMatchers(HttpMethod.GET, MY_PROFILE, MY_EQUIPMENT).hasAuthority("SCOPE_$READ_SCOPE")
-                it.requestMatchers(HttpMethod.PATCH, MY_PROFILE, MY_EQUIPMENT).hasAuthority("SCOPE_$WRITE_SCOPE")
-                it.requestMatchers(HttpMethod.GET, PROFILE_IMAGE).hasAuthority("SCOPE_$READ_SCOPE")
-                it.requestMatchers(HttpMethod.PUT, MY_PROFILE_IMAGE).hasAuthority("SCOPE_$WRITE_SCOPE")
+                it
+                    .requestMatchers(HttpMethod.GET, MY_PROFILE, MY_EQUIPMENT, MY_CHANNEL_PROFILE)
+                    .hasAuthority("SCOPE_$READ_SCOPE")
+                it
+                    .requestMatchers(HttpMethod.PATCH, MY_PROFILE, MY_EQUIPMENT, MY_CHANNEL_PROFILE)
+                    .hasAuthority("SCOPE_$WRITE_SCOPE")
+                it
+                    .requestMatchers(HttpMethod.GET, PROFILE_IMAGE, CHANNEL_PROFILE_IMAGE)
+                    .hasAuthority("SCOPE_$READ_SCOPE")
+                it
+                    .requestMatchers(HttpMethod.PUT, MY_PROFILE_IMAGE, MY_CHANNEL_PROFILE_IMAGE)
+                    .hasAuthority("SCOPE_$WRITE_SCOPE")
                 it.requestMatchers(HttpMethod.GET, MY_PRIVACY).hasAuthority("SCOPE_$PRIVACY_READ_SCOPE")
                 it.requestMatchers(HttpMethod.PATCH, MY_PRIVACY).hasAuthority("SCOPE_$PRIVACY_WRITE_SCOPE")
                 it
-                    .requestMatchers(HttpMethod.GET, PROFILE_COLLECTION, PUBLIC_PROFILE)
+                    .requestMatchers(HttpMethod.GET, PROFILE_COLLECTION, PUBLIC_PROFILE, RESOLVED_CHANNEL_PROFILE)
                     .hasAuthority("SCOPE_$PUBLIC_READ_SCOPE")
                 it.anyRequest().denyAll()
             }.oauth2ResourceServer { resource ->
@@ -95,23 +103,32 @@ class ProfileSecurity {
         return when (request.method) {
             "GET" -> requiredGetScope(path)
             "PATCH" -> requiredPatchScope(path)
-            "PUT" -> WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE }
+            "PUT" -> WRITE_SCOPE.takeIf { path == MY_PROFILE_IMAGE || myChannelImagePath.matches(path) }
             else -> null
         }
     }
 
     private fun requiredGetScope(path: String): String? =
         when {
-            path == MY_PROFILE || path == MY_EQUIPMENT || imagePath.matches(path) -> READ_SCOPE
+            path == MY_PROFILE ||
+                path == MY_EQUIPMENT ||
+                myChannelProfilePath.matches(path) ||
+                imagePath.matches(path) ||
+                channelImagePathRegex.matches(path) -> READ_SCOPE
+
             path == MY_PRIVACY -> PRIVACY_READ_SCOPE
-            path == PROFILE_COLLECTION || publicProfilePath.matches(path) -> PUBLIC_READ_SCOPE
+
+            path == PROFILE_COLLECTION ||
+                publicProfilePath.matches(path) ||
+                resolvedChannelProfilePath.matches(path) -> PUBLIC_READ_SCOPE
+
             else -> null
         }
 
     private fun requiredPatchScope(path: String): String? =
-        when (path) {
-            MY_PROFILE, MY_EQUIPMENT -> WRITE_SCOPE
-            MY_PRIVACY -> PRIVACY_WRITE_SCOPE
+        when {
+            path == MY_PROFILE || path == MY_EQUIPMENT || myChannelProfilePath.matches(path) -> WRITE_SCOPE
+            path == MY_PRIVACY -> PRIVACY_WRITE_SCOPE
             else -> null
         }
 }
@@ -159,6 +176,10 @@ internal fun hasValidTemporalMetadata(token: Jwt): Boolean {
 }
 
 private val imagePath = Regex("/api/v1/profiles/[^/]+/image")
+private val myChannelProfilePath = Regex("/api/v1/profiles/me/channels/[^/]+")
+private val myChannelImagePath = Regex("/api/v1/profiles/me/channels/[^/]+/image")
+private val resolvedChannelProfilePath = Regex("/api/v1/profiles/[^/]+/channels/[^/]+")
+private val channelImagePathRegex = Regex("/api/v1/profiles/[^/]+/channels/[^/]+/image")
 private val publicProfilePath = Regex("/api/v1/profiles/[^/]+")
 private const val PUBLIC_READ_SCOPE = "user.profile.public:read"
 private const val PRIVACY_READ_SCOPE = "user.privacy:read"

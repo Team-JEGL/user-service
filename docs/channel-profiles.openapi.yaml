@@ -1,0 +1,954 @@
+openapi: 3.0.3
+info:
+  title: User Service Per-Channel Profile Override API
+  version: 1.0.0
+  description: >-
+    Per-user, per-channel profile override and resolved read API (P1-08 part A, D-V41-35, C1-P02).
+    Supports channel-scoped overrides for displayName, avatar, and bio using explicit
+    INHERIT / OVERRIDE / CLEAR semantics (`displayName` supports INHERIT and OVERRIDE only;
+    `avatar` and `bio` support INHERIT, OVERRIDE, and CLEAR). AI users (`actorKind=AI`) share the
+    exact same override, resolution, cooldown, image validation, and public read contract as HUMAN
+    users, with service-only write/owner-read endpoints under `/api/v1/internal/ai-profiles/...`.
+
+    Membership verification and channel visibility-ceiling enforcement are abstracted behind
+    `SpaceAccessPort.decideSpaceAccess` (P1-08 part B will wire a `CommunitySpaceAccessClient`
+    adapter to community-service). Provider selection is explicit and bean-order independent:
+    `user.channel-profile.space-access.provider=fail-closed` (the default when unset) always
+    activates `FailClosedSpaceAccessPort`—even if a `CommunitySpaceAccessClient` bean is present—and
+    denies every channel read and write with HTTP 403 `CHANNEL_ACCESS_DENIED` and
+    `reasonCode: UNDETERMINED`. Setting `user.channel-profile.space-access.provider=community-service`
+    without registering a concrete `CommunitySpaceAccessClient` bean activates
+    `UnwiredCommunitySpaceAccessPort`, which also fails closed (`DENY` / `UNDETERMINED`) so
+    flipping the flag never fails open. Any runtime exception from `SpaceAccessPort` also fails
+    closed to `DENY` / `UNDETERMINED`. For non-owner resolved reads (profile and image), a `null`
+    or `PRIVATE` `visibilityCeiling` fails closed before querying profile tables, returning HTTP 403
+    `CHANNEL_ACCESS_DENIED` (`UNDETERMINED` or `PERMISSION_MISSING`) independent of target profile
+    existence.
+paths:
+  /api/v1/profiles/me/channels/{channelId}:
+    parameters:
+      - $ref: "#/components/parameters/ChannelId"
+    get:
+      operationId: getOwnChannelProfile
+      summary: Read the authenticated user's channel profile override state and resolved view
+      description: >-
+        Requires a user bearer JWT with scope `user.profile:read` and a `SpaceAccessPort`
+        `ALLOW` decision for `CHANNEL_PROFILE_READ`. Returns both raw override states and the
+        owner's resolved channel profile (falling back to the base profile for `INHERIT` fields).
+        When no override row has been persisted yet, returns a virtual `INHERIT` snapshot with
+        `revision: 0`, `createdAt: null`, `updatedAt: null`, and a strong `ETag` derived from the
+        complete owner snapshot representation.
+      x-required-scope: user.profile:read
+      security:
+        - userBearer: []
+      responses:
+        "200":
+          description: Current channel profile override state and resolved owner snapshot
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelProfileSnapshot"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/UserChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+    patch:
+      operationId: patchOwnChannelProfile
+      summary: Update the authenticated user's channel profile overrides
+      description: >-
+        Requires a user bearer JWT with scope `user.profile:write` and a `SpaceAccessPort`
+        `ALLOW` decision for `CHANNEL_PROFILE_WRITE`. Accepts `application/merge-patch+json`
+        containing one or more of `displayName`, `avatar`, or `bio`.
+        `displayName` supports `INHERIT` and `OVERRIDE` (Q-05 pattern `^[가-힣A-Za-z0-9_]{2,20}$`)
+        and enforces a 30-day per-channel cooldown whenever a new `OVERRIDE` value is applied
+        (`409 USER_NICKNAME_CHANGE_TOO_SOON` with `nicknameChangeAvailableAt`).
+        `avatar` supports `INHERIT` and `CLEAR` via PATCH (use `PUT .../image` to set `OVERRIDE`).
+        `bio` supports `INHERIT`, `CLEAR`, and `OVERRIDE` (max 1000 Unicode code points, NUL
+        `\u0000` forbidden). No-op patches return `200 OK` without bumping `revision`, triggering
+        cooldown, or publishing an outbox event. Persisted changes increment `revision` and record
+        `user.profile.updated.v1` in the outbox within the same transaction.
+      x-required-scope: user.profile:write
+      security:
+        - userBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: "#/components/schemas/ChannelProfilePatchRequest"
+      responses:
+        "200":
+          description: Updated (or unchanged) channel profile snapshot
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelProfileSnapshot"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/UserChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+        "409":
+          $ref: "#/components/responses/DisplayNameCooldownConflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+
+  /api/v1/profiles/me/channels/{channelId}/image:
+    parameters:
+      - $ref: "#/components/parameters/ChannelId"
+    put:
+      operationId: replaceOwnChannelProfileImage
+      summary: Upload or replace the authenticated user's channel avatar override image
+      description: >-
+        Requires a user bearer JWT with scope `user.profile:write` and a `SpaceAccessPort`
+        `ALLOW` decision for `CHANNEL_PROFILE_WRITE`. Accepts raw JPEG, PNG, or WebP image bytes
+        up to 5 MiB (5,242,880 bytes, checked before JPEG EOI truncation). Format and structural
+        end boundaries are detected from raw bytes; filename and request `Content-Type` are
+        ignored. Uploads the image to `ProfileImageStorage`, sets `avatar.mode` to `OVERRIDE` with
+        the new object ID, increments `revision`, and records `user.profile.updated.v1` in the
+        outbox. Returns `204 No Content` with the updated channel profile `ETag`.
+      x-required-scope: user.profile:write
+      security:
+        - userBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        description: Raw JPEG, PNG, or WebP image bytes (maximum 5,242,880 bytes).
+        content:
+          image/jpeg:
+            schema:
+              type: string
+              format: binary
+          image/png:
+            schema:
+              type: string
+              format: binary
+          image/webp:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "204":
+          description: Channel avatar override image stored and applied
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/UserChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/ImageTooLarge"
+        "415":
+          $ref: "#/components/responses/ImageUnsupportedFormat"
+        "503":
+          $ref: "#/components/responses/ImageUnavailable"
+
+  /api/v1/profiles/{userId}/channels/{channelId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - $ref: "#/components/parameters/ChannelId"
+    get:
+      operationId: getResolvedChannelProfile
+      summary: Read a user's resolved profile card in a channel
+      description: >-
+        Requires a user bearer JWT with scope `user.profile.public:read` and a `SpaceAccessPort`
+        `ALLOW` decision for `CHANNEL_PROFILE_READ` on the viewer. Applies identically to `HUMAN`
+        and `AI` target users. Resolves `displayName`, `imageUrl`, and `bio` according to
+        `INHERIT` / `OVERRIDE` / `CLEAR` rules (`CLEAR` resolves to `null` without falling back
+        to the base profile). For non-owner viewers, a `null` or `PRIVATE` `visibilityCeiling`
+        fails closed with `403 CHANNEL_ACCESS_DENIED` (`UNDETERMINED` or `PERMISSION_MISSING`)
+        before checking target profile existence. Under `PUBLIC` or `MEMBERS_ONLY` ceilings,
+        visibility-gated fields (`displayName`, `imageUrl`, `bio`, `level`, `growth`,
+        `representativeBadgeId`, and corresponding keys in `sources`) are filtered by the target
+        user's per-field privacy setting (evaluating `FOLLOWERS` via `ProfileViewerRelationPort`).
+        Hidden fields are omitted from the JSON object. Returns a strong `ETag` derived strictly
+        from the visible JSON representation so hidden mutations and row existence are never
+        disclosed.
+      x-required-scope: user.profile.public:read
+      security:
+        - userBearer: []
+      responses:
+        "200":
+          description: Resolved channel profile snapshot filtered by viewer visibility and ceiling
+          headers:
+            ETag:
+              $ref: "#/components/headers/ResolvedChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolvedChannelProfileResponse"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/UserChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+
+  /api/v1/profiles/{userId}/channels/{channelId}/image:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - $ref: "#/components/parameters/ChannelId"
+    get:
+      operationId: getChannelProfileImage
+      summary: Download a user's resolved channel avatar image
+      description: >-
+        Requires a user bearer JWT with scope `user.profile:read` and a `SpaceAccessPort`
+        `ALLOW` decision for `CHANNEL_PROFILE_READ` on the viewer. Applies identically to `HUMAN`
+        and `AI` target users. Resolves the image by `avatar.mode` (`OVERRIDE` -> channel avatar,
+        `INHERIT` -> base profile avatar, `CLEAR` -> none). For non-owner viewers, a `null` or
+        `PRIVATE` `visibilityCeiling` fails closed with `403 CHANNEL_ACCESS_DENIED` before checking
+        target profile existence. Returns `404 PROFILE_IMAGE_NOT_FOUND` when the resolved image is
+        absent (`CLEAR` or no uploaded image) or hidden by image privacy settings. Returns raw image
+        bytes with detected `Content-Type`, `Cache-Control: no-store`, and
+        `X-Content-Type-Options: nosniff` (no `ETag`).
+      x-required-scope: user.profile:read
+      security:
+        - userBearer: []
+      responses:
+        "200":
+          description: Resolved channel avatar image bytes
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/UserChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileOrImageNotFound"
+        "503":
+          $ref: "#/components/responses/ImageUnavailable"
+
+  /api/v1/internal/ai-profiles/{userId}/channels/{channelId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - $ref: "#/components/parameters/ChannelId"
+    get:
+      operationId: getInternalAiChannelProfile
+      summary: (Service only) Read an AI user's channel profile override state and resolved view
+      description: >-
+        Requires `svc-ai-agent` `client_credentials` JWT (`aud: user-service`,
+        `scope: user.ai-profile:write`, `sub == client_id == svc-ai-agent`, no user-only claims
+        `roles`/`sid`/`auth_time`/`amr`/`acr`) and a `SpaceAccessPort` `ALLOW` decision for
+        `CHANNEL_PROFILE_READ`. Shares the exact same snapshot contract as
+        `GET /api/v1/profiles/me/channels/{channelId}` with `actorKind=AI`. Returns
+        `404 USER_PROFILE_NOT_FOUND` when the AI profile does not exist or when `userId` belongs
+        to a `HUMAN` profile.
+      x-required-scope: user.ai-profile:write
+      security:
+        - aiServiceBearer: []
+      responses:
+        "200":
+          description: Current AI channel profile override state and resolved owner snapshot
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelProfileSnapshot"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AiChannelForbidden"
+        "404":
+          $ref: "#/components/responses/AiProfileNotFound"
+    patch:
+      operationId: patchInternalAiChannelProfile
+      summary: (Service only) Update an AI user's channel profile overrides
+      description: >-
+        Requires `svc-ai-agent` `client_credentials` JWT (`aud: user-service`,
+        `scope: user.ai-profile:write`) and a `SpaceAccessPort` `ALLOW` decision for
+        `CHANNEL_PROFILE_WRITE`. Shares the exact same `application/merge-patch+json` request
+        contract, validation rules (Q-05 `displayName`, 1000-codepoint `bio`), `If-Match`
+        precondition, 30-day per-channel `displayName` cooldown, and outbox event semantics as
+        `PATCH /api/v1/profiles/me/channels/{channelId}`. Returns `409 USER_ACTOR_KIND_CONFLICT`
+        when `userId` belongs to a `HUMAN` profile and `404 USER_PROFILE_NOT_FOUND` when no
+        profile exists.
+      x-required-scope: user.ai-profile:write
+      security:
+        - aiServiceBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: "#/components/schemas/ChannelProfilePatchRequest"
+      responses:
+        "200":
+          description: Updated (or unchanged) AI channel profile snapshot
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelProfileSnapshot"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AiChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+        "409":
+          $ref: "#/components/responses/AiPatchConflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+
+  /api/v1/internal/ai-profiles/{userId}/channels/{channelId}/image:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - $ref: "#/components/parameters/ChannelId"
+    put:
+      operationId: replaceInternalAiChannelProfileImage
+      summary: (Service only) Upload or replace an AI user's channel avatar override image
+      description: >-
+        Requires `svc-ai-agent` `client_credentials` JWT (`aud: user-service`,
+        `scope: user.ai-profile:write`) and a `SpaceAccessPort` `ALLOW` decision for
+        `CHANNEL_PROFILE_WRITE`. Shares the exact same 5 MiB JPEG/PNG/WebP byte-validation,
+        `If-Match` precondition, storage upload, and outbox contract as
+        `PUT /api/v1/profiles/me/channels/{channelId}/image`. Returns
+        `409 USER_ACTOR_KIND_CONFLICT` when `userId` belongs to a `HUMAN` profile and
+        `404 USER_PROFILE_NOT_FOUND` when no profile exists.
+      x-required-scope: user.ai-profile:write
+      security:
+        - aiServiceBearer: []
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        description: Raw JPEG, PNG, or WebP image bytes (maximum 5,242,880 bytes).
+        content:
+          image/jpeg:
+            schema:
+              type: string
+              format: binary
+          image/png:
+            schema:
+              type: string
+              format: binary
+          image/webp:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "204":
+          description: AI channel avatar override image stored and applied
+          headers:
+            ETag:
+              $ref: "#/components/headers/OwnerChannelProfileETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AiChannelForbidden"
+        "404":
+          $ref: "#/components/responses/ProfileNotFound"
+        "409":
+          $ref: "#/components/responses/ActorKindConflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/ImageTooLarge"
+        "415":
+          $ref: "#/components/responses/ImageUnsupportedFormat"
+        "503":
+          $ref: "#/components/responses/ImageUnavailable"
+
+components:
+  securitySchemes:
+    userBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        RS256 user access JWT with `aud=user-service`, canonical lowercase UUIDv7 `sub`, and
+        required `kid`, `iat`, `exp`. Required scopes by route:
+        `user.profile:read` (`GET /api/v1/profiles/me/channels/{channelId}`,
+        `GET /api/v1/profiles/{userId}/channels/{channelId}/image`),
+        `user.profile:write` (`PATCH /api/v1/profiles/me/channels/{channelId}`,
+        `PUT /api/v1/profiles/me/channels/{channelId}/image`),
+        `user.profile.public:read` (`GET /api/v1/profiles/{userId}/channels/{channelId}`).
+    aiServiceBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        RS256 `client_credentials` JWT issued for `svc-ai-agent` with `aud=user-service`,
+        `scope=user.ai-profile:write`, `sub == client_id == svc-ai-agent`, required `kid`, `exp`,
+        raw `iat`, `jti`, and no user-only claims (`roles`, `sid`, `auth_time`, `amr`, `acr`).
+  parameters:
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Canonical lowercase UUIDv7 identifying the target user profile.
+      schema:
+        $ref: "#/components/schemas/Uuid7"
+    ChannelId:
+      name: channelId
+      in: path
+      required: true
+      description: Canonical lowercase UUIDv7 identifying the target channel.
+      schema:
+        $ref: "#/components/schemas/Uuid7"
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: >-
+        Optional strong ETag from a prior owner channel profile snapshot (SHA-256 validator over
+        the complete owner snapshot representation, covering both inherited base fields and channel
+        overrides). Mismatches return `412 PRECONDITION_FAILED`.
+      schema:
+        type: string
+  headers:
+    OwnerChannelProfileETag:
+      description: Strong quoted SHA-256 ETag derived from the complete owner snapshot JSON representation.
+      schema:
+        type: string
+    ResolvedChannelProfileETag:
+      description: >-
+        Strong quoted SHA-256 ETag derived solely from the viewer-filtered resolved JSON
+        representation (never exposes raw database revisions or hidden mutations).
+      schema:
+        type: string
+    NoStore:
+      description: Prevents intermediary and browser caching of profile responses.
+      schema:
+        type: string
+        enum: [no-store]
+  responses:
+    ValidationFailed:
+      description: Invalid path UUIDv7 or patch payload (`VALIDATION_FAILED`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Unauthorized:
+      description: Missing or invalid bearer JWT (`AUTH_UNAUTHENTICATED`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    UserChannelForbidden:
+      description: >-
+        Missing required OAuth2 scope (`AUTH_INSUFFICIENT_SCOPE`), general access denial
+        (`AUTH_FORBIDDEN`), or `SpaceAccessPort` denial (`CHANNEL_ACCESS_DENIED` with
+        `reasonCode`; defaults to `UNDETERMINED` while fail-closed).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    AiChannelForbidden:
+      description: >-
+        Missing `user.ai-profile:write` scope (`AUTH_INSUFFICIENT_SCOPE`), non-`svc-ai-agent` or
+        user token (`AUTH_FORBIDDEN`), or `SpaceAccessPort` denial (`CHANNEL_ACCESS_DENIED` with
+        `reasonCode`; defaults to `UNDETERMINED` while fail-closed).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ProfileNotFound:
+      description: Target user profile does not exist (`USER_PROFILE_NOT_FOUND`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    AiProfileNotFound:
+      description: >-
+        AI profile does not exist or target `userId` belongs to a `HUMAN` profile
+        (`USER_PROFILE_NOT_FOUND`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ProfileOrImageNotFound:
+      description: >-
+        Target user profile does not exist (`USER_PROFILE_NOT_FOUND`), or the resolved channel
+        avatar is absent (`CLEAR` / no uploaded image) or hidden from the viewer
+        (`PROFILE_IMAGE_NOT_FOUND`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    DisplayNameCooldownConflict:
+      description: >-
+        Channel `displayName` override was changed within the last 30 days
+        (`USER_NICKNAME_CHANGE_TOO_SOON`, includes `nicknameChangeAvailableAt`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ActorKindConflict:
+      description: Target `userId` belongs to a `HUMAN` profile (`USER_ACTOR_KIND_CONFLICT`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    AiPatchConflict:
+      description: >-
+        Target `userId` belongs to a `HUMAN` profile (`USER_ACTOR_KIND_CONFLICT`), or the channel
+        `displayName` override is within its 30-day per-channel cooldown
+        (`USER_NICKNAME_CHANGE_TOO_SOON`, includes `nicknameChangeAvailableAt`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    PreconditionFailed:
+      description: "`If-Match` ETag precondition failed (`PRECONDITION_FAILED`)."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ImageTooLarge:
+      description: Raw request body exceeds 5 MiB (5,242,880 bytes) (`PROFILE_IMAGE_TOO_LARGE`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ImageUnsupportedFormat:
+      description: >-
+        Request body does not match a valid JPEG, PNG, or WebP structure
+        (`PROFILE_IMAGE_UNSUPPORTED_FORMAT`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    ImageUnavailable:
+      description: >-
+        Image storage error, database access failure, or referenced object cannot be read/validated
+        (`PROFILE_IMAGE_UNAVAILABLE`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+  schemas:
+    Uuid7:
+      type: string
+      format: uuid
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    ActorKind:
+      type: string
+      enum: [HUMAN, AI]
+    SpaceScopeKind:
+      type: string
+      enum: [CHANNEL]
+      description: >-
+        Scope kind per D-V41-35. Only `CHANNEL` is supported in P1-08 part A; `CREW` and `TEAM`
+        remain excluded until `C1-P01` is finalized.
+    DisplayNameOverrideMode:
+      type: string
+      enum: [INHERIT, OVERRIDE]
+      description: >-
+        `displayName` cannot be cleared; it either inherits the base profile nickname (`INHERIT`)
+        or overrides it for the channel (`OVERRIDE`).
+    FieldOverrideMode:
+      type: string
+      enum: [INHERIT, OVERRIDE, CLEAR]
+      description: >-
+        `INHERIT` falls back to the base profile value; `OVERRIDE` uses the channel-specific value;
+        `CLEAR` explicitly resolves to `null` without falling back to the base profile.
+    SpaceAccessReasonCode:
+      type: string
+      enum:
+        - MEMBER_PERMITTED
+        - UNDETERMINED
+        - SPACE_NOT_FOUND
+        - SPACE_INACTIVE
+        - NOT_MEMBER
+        - PERMISSION_MISSING
+      description: >-
+        Access decision reason codes aligned with `community-v0.1.0` `decideSpaceAccess`.
+        HTTP 403 `CHANNEL_ACCESS_DENIED` carries the deny reason code (default `UNDETERMINED`
+        while fail-closed).
+    ChannelProfilePatchRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        displayName:
+          oneOf:
+            - $ref: "#/components/schemas/DisplayNameInheritPatch"
+            - $ref: "#/components/schemas/DisplayNameOverridePatch"
+        avatar:
+          $ref: "#/components/schemas/AvatarPatch"
+        bio:
+          oneOf:
+            - $ref: "#/components/schemas/BioInheritOrClearPatch"
+            - $ref: "#/components/schemas/BioOverridePatch"
+    DisplayNameInheritPatch:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [INHERIT]
+    DisplayNameOverridePatch:
+      type: object
+      additionalProperties: false
+      required: [mode, value]
+      properties:
+        mode:
+          type: string
+          enum: [OVERRIDE]
+        value:
+          type: string
+          pattern: "^[가-힣A-Za-z0-9_]{2,20}$"
+          description: Q-05 displayName rule (2–20 characters of Hangul syllables, ASCII letters, digits, or `_`).
+    AvatarPatch:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [INHERIT, CLEAR]
+          description: >-
+            Resets avatar to base profile (`INHERIT`) or clears it to `null` (`CLEAR`). To set an
+            `OVERRIDE` image, use `PUT .../channels/{channelId}/image`.
+    BioInheritOrClearPatch:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [INHERIT, CLEAR]
+    BioOverridePatch:
+      type: object
+      additionalProperties: false
+      required: [mode, value]
+      properties:
+        mode:
+          type: string
+          enum: [OVERRIDE]
+        value:
+          type: string
+          maxLength: 1000
+          description: >-
+            Channel bio override string. Enforced at most 1000 Unicode code points; NUL (`\u0000`)
+            characters are rejected with `400 VALIDATION_FAILED`.
+    DisplayNameOverrideState:
+      type: object
+      required: [mode, value, changedAt]
+      properties:
+        mode:
+          $ref: "#/components/schemas/DisplayNameOverrideMode"
+        value:
+          type: string
+          nullable: true
+        changedAt:
+          type: string
+          format: date-time
+          nullable: true
+    AvatarOverrideState:
+      type: object
+      required: [mode, imageUrl]
+      properties:
+        mode:
+          $ref: "#/components/schemas/FieldOverrideMode"
+        imageUrl:
+          type: string
+          nullable: true
+          description: >-
+            Relative path `/api/v1/profiles/{userId}/channels/{channelId}/image` when a channel
+            avatar override image is stored; otherwise `null`.
+    BioOverrideState:
+      type: object
+      required: [mode, value]
+      properties:
+        mode:
+          $ref: "#/components/schemas/FieldOverrideMode"
+        value:
+          type: string
+          nullable: true
+    ChannelProfileOverrides:
+      type: object
+      required: [displayName, avatar, bio]
+      properties:
+        displayName:
+          $ref: "#/components/schemas/DisplayNameOverrideState"
+        avatar:
+          $ref: "#/components/schemas/AvatarOverrideState"
+        bio:
+          $ref: "#/components/schemas/BioOverrideState"
+    ChannelProfileFieldSources:
+      type: object
+      required: [displayName, avatar, bio]
+      properties:
+        displayName:
+          $ref: "#/components/schemas/DisplayNameOverrideMode"
+        avatar:
+          $ref: "#/components/schemas/FieldOverrideMode"
+        bio:
+          $ref: "#/components/schemas/FieldOverrideMode"
+    ResolvedChannelProfileFieldSources:
+      type: object
+      description: >-
+        Contains override mode metadata only for fields visible to the requesting viewer under
+        per-field privacy settings and `visibilityCeiling`.
+      properties:
+        displayName:
+          $ref: "#/components/schemas/DisplayNameOverrideMode"
+        avatar:
+          $ref: "#/components/schemas/FieldOverrideMode"
+        bio:
+          $ref: "#/components/schemas/FieldOverrideMode"
+    Growth:
+      type: object
+      required: [level, totalExperience]
+      properties:
+        level:
+          type: integer
+        totalExperience:
+          type: integer
+          format: int64
+    ResolvedOwnerChannelProfile:
+      type: object
+      required:
+        - displayName
+        - imageUrl
+        - bio
+        - growth
+        - representativeBadgeId
+        - equipment
+        - appearance
+        - badgeCount
+        - challengeCompletionCount
+        - sources
+      properties:
+        displayName:
+          type: string
+        imageUrl:
+          type: string
+          nullable: true
+        bio:
+          type: string
+          nullable: true
+        growth:
+          $ref: "#/components/schemas/Growth"
+        representativeBadgeId:
+          type: string
+          format: uuid
+          pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          nullable: true
+        equipment:
+          type: object
+        appearance:
+          type: object
+        badgeCount:
+          type: integer
+        challengeCompletionCount:
+          type: integer
+        sources:
+          $ref: "#/components/schemas/ChannelProfileFieldSources"
+    ChannelProfileSnapshot:
+      type: object
+      required:
+        - userId
+        - channelId
+        - scopeKind
+        - actorKind
+        - retentionPolicyKey
+        - overrides
+        - resolved
+        - revision
+        - createdAt
+        - updatedAt
+      properties:
+        userId:
+          $ref: "#/components/schemas/Uuid7"
+        channelId:
+          $ref: "#/components/schemas/Uuid7"
+        scopeKind:
+          $ref: "#/components/schemas/SpaceScopeKind"
+        actorKind:
+          $ref: "#/components/schemas/ActorKind"
+        retentionPolicyKey:
+          type: string
+          nullable: true
+          x-pending-decision:
+            - C1-P02
+          description: Reserved nullable retention policy key pending decision C1-P02.
+        overrides:
+          $ref: "#/components/schemas/ChannelProfileOverrides"
+        resolved:
+          $ref: "#/components/schemas/ResolvedOwnerChannelProfile"
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+    ResolvedChannelProfileResponse:
+      type: object
+      required:
+        - userId
+        - channelId
+        - scopeKind
+        - actorKind
+        - retentionPolicyKey
+        - equipment
+        - appearance
+        - sources
+      properties:
+        userId:
+          $ref: "#/components/schemas/Uuid7"
+        channelId:
+          $ref: "#/components/schemas/Uuid7"
+        scopeKind:
+          $ref: "#/components/schemas/SpaceScopeKind"
+        actorKind:
+          $ref: "#/components/schemas/ActorKind"
+        retentionPolicyKey:
+          type: string
+          nullable: true
+          x-pending-decision:
+            - C1-P02
+          description: Reserved nullable retention policy key pending decision C1-P02.
+        displayName:
+          type: string
+          description: Present when visible to the viewer; resolved via `INHERIT` or `OVERRIDE`.
+        imageUrl:
+          type: string
+          nullable: true
+          description: >-
+            Present when visible to the viewer. Relative path
+            `/api/v1/profiles/{userId}/channels/{channelId}/image` when `OVERRIDE`, base profile
+            `imageUrl` when `INHERIT`, or `null` when `CLEAR` or absent.
+        bio:
+          type: string
+          nullable: true
+          description: Present when visible to the viewer; `null` when `CLEAR` or absent.
+        level:
+          type: integer
+          description: Present when level visibility allows the viewer.
+        growth:
+          $ref: "#/components/schemas/Growth"
+          description: Present when level visibility allows the viewer.
+        representativeBadgeId:
+          type: string
+          format: uuid
+          pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          nullable: true
+          description: Present when representative badge visibility allows the viewer.
+        equipment:
+          type: object
+          description: Public card equipment filtered by visibility and `visibilityCeiling`.
+        appearance:
+          type: object
+          description: Appearance metadata derived from the visible equipment.
+        sources:
+          $ref: "#/components/schemas/ResolvedChannelProfileFieldSources"
+    ProblemDetail:
+      type: object
+      required: [type, title, status, instance, code, traceId]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        instance:
+          type: string
+        code:
+          type: string
+        traceId:
+          type: string
+        reasonCode:
+          $ref: "#/components/schemas/SpaceAccessReasonCode"
+        nicknameChangeAvailableAt:
+          type: string
+          format: date-time
+        errors:
+          type: array
+          items:
+            type: object
+            required: [pointer, code]
+            properties:
+              pointer:
+                type: string
+              code:
+                type: string

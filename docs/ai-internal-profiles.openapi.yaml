@@ -1,0 +1,316 @@
+openapi: 3.0.3
+info:
+  title: User Service Internal AI Profile API
+  version: 1.0.0
+  description: >-
+    Service-only synchronous provisioning, approved-config-version updates, and readiness lookup
+    for AI user profiles (P1-07a, D-V41-27, D-V41-42). AI profiles share the exact same profile
+    table and public card contracts as HUMAN profiles (distinguished by actorKind=AI) and are
+    never provisioned through the human auth.account.activated.v1 Kafka consumer.
+paths:
+  /api/v1/internal/ai-profiles/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        description: Canonical lowercase UUIDv7 issued by auth-service POST /api/v1/internal/ai-accounts.
+        schema:
+          $ref: "#/components/schemas/Uuid7"
+    get:
+      operationId: getInternalAiProfile
+      summary: (Service only) Read an AI user's profile and readiness state
+      description: >-
+        Requires svc-ai-agent client_credentials JWT (aud: user-service, scope: user.ai-profile:write,
+        sub == client_id == svc-ai-agent, no roles/sid/auth_time/amr/acr).
+        Returns 404 USER_PROFILE_NOT_FOUND when the AI profile is not yet provisioned or when
+        the target userId belongs to a HUMAN profile.
+      security:
+        - aiServiceBearer: []
+      responses:
+        "200":
+          description: AI profile is provisioned and ready
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiProfileResponse"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      operationId: upsertInternalAiProfile
+      summary: (Service only) Idempotently provision or update an AI user's profile by approvedConfigVersion
+      description: >-
+        Requires svc-ai-agent client_credentials JWT (aud: user-service, scope: user.ai-profile:write).
+        Creates an actorKind=AI profile on first call (201 Created) and publishes user.profile.created.v1.
+        Repeat calls with the same approvedConfigVersion and identical normalized fields return 200 OK
+        without bumping revision or publishing duplicate outbox events.
+        Higher approvedConfigVersion applies updates immediately without the 30-day human nickname
+        cooldown and publishes user.profile.updated.v1.
+        Lower approvedConfigVersion returns 409 USER_AI_CONFIG_VERSION_STALE; same version with
+        differing fields returns 409 USER_AI_CONFIG_VERSION_CONFLICT; existing HUMAN userId returns
+        409 USER_ACTOR_KIND_CONFLICT.
+      security:
+        - aiServiceBearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Correlation-Id
+          in: header
+          required: false
+          description: Optional lowercase UUIDv7 propagated to user.profile.created.v1 correlationid.
+          schema:
+            $ref: "#/components/schemas/Uuid7"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AiProfileUpsertRequest"
+      responses:
+        "200":
+          description: Existing AI profile matched idempotently or updated to a higher approvedConfigVersion
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiProfileResponse"
+        "201":
+          description: AI profile synchronously provisioned and ready
+          headers:
+            Location:
+              schema:
+                type: string
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiProfileResponse"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: >-
+            Actor kind conflict (USER_ACTOR_KIND_CONFLICT), stale config version
+            (USER_AI_CONFIG_VERSION_STALE), or same-version payload drift
+            (USER_AI_CONFIG_VERSION_CONFLICT).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+components:
+  securitySchemes:
+    aiServiceBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 client_credentials JWT issued for svc-ai-agent with aud=user-service and scope=user.ai-profile:write.
+  responses:
+    ValidationFailed:
+      description: Validation failed (VALIDATION_FAILED)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Unauthorized:
+      description: Missing or invalid bearer JWT (AUTH_UNAUTHENTICATED)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Forbidden:
+      description: Missing scope (AUTH_INSUFFICIENT_SCOPE) or non-svc-ai-agent/user token (AUTH_FORBIDDEN)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    NotFound:
+      description: AI profile does not exist or target belongs to HUMAN (USER_PROFILE_NOT_FOUND)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    PreconditionFailed:
+      description: If-Match ETag precondition failed (PRECONDITION_FAILED)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+  schemas:
+    Uuid7:
+      type: string
+      format: uuid
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    AiProfileUpsertRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - approvedConfigVersion
+        - nickname
+      properties:
+        approvedConfigVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        nickname:
+          type: string
+          pattern: "^[가-힣A-Za-z0-9_]{2,20}$"
+        bio:
+          type: string
+          nullable: true
+          maxLength: 1000
+        preferences:
+          type: object
+          additionalProperties: false
+          properties:
+            locale:
+              type: string
+              pattern: "^[a-z]{2,3}(-[A-Z]{2})?$"
+            timeZone:
+              type: string
+              maxLength: 64
+            appearanceMode:
+              type: string
+              enum: [LIGHT, DARK, SYSTEM]
+        searchable:
+          type: boolean
+          default: true
+    AiProfileResponse:
+      type: object
+      required:
+        - userId
+        - actorKind
+        - ready
+        - approvedConfigVersion
+        - nickname
+        - preferences
+        - growth
+        - equipment
+        - appearance
+        - badgeCount
+        - challengeCompletionCount
+        - searchable
+        - createdAt
+        - updatedAt
+      properties:
+        userId:
+          $ref: "#/components/schemas/Uuid7"
+        actorKind:
+          type: string
+          enum: [AI]
+        ready:
+          type: boolean
+          enum: [true]
+        approvedConfigVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        nickname:
+          type: string
+        bio:
+          type: string
+          nullable: true
+        imageUrl:
+          type: string
+          nullable: true
+        preferences:
+          type: object
+          required: [locale, timeZone, appearanceMode]
+          properties:
+            locale:
+              type: string
+            timeZone:
+              type: string
+            appearanceMode:
+              type: string
+              enum: [LIGHT, DARK, SYSTEM]
+        growth:
+          type: object
+          required: [level, totalExperience]
+          properties:
+            level:
+              type: integer
+            totalExperience:
+              type: integer
+              format: int64
+        representativeBadgeId:
+          $ref: "#/components/schemas/Uuid7"
+          nullable: true
+        equipment:
+          type: object
+        appearance:
+          type: object
+        badgeCount:
+          type: integer
+        challengeCompletionCount:
+          type: integer
+        searchable:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ProblemDetail:
+      type: object
+      required: [type, title, status, instance, code, traceId]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        instance:
+          type: string
+        code:
+          type: string
+        traceId:
+          type: string
+        currentApprovedConfigVersion:
+          type: integer
+          format: int64
+        errors:
+          type: array
+          items:
+            type: object
+            required: [pointer, code]
+            properties:
+              pointer:
+                type: string
+              code:
+                type: string

@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletResponse
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.core.annotation.Order
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
@@ -46,6 +47,7 @@ class ProfileSecurity {
         }
 
     @Bean
+    @Order(2)
     fun profileSecurityChain(
         http: HttpSecurity,
         json: JsonMapper,
@@ -73,7 +75,7 @@ class ProfileSecurity {
                         if (error is OAuth2AuthenticationException) "Bearer error=\"invalid_token\"" else "Bearer"
                     response.setHeader(HttpHeaders.WWW_AUTHENTICATE, challenge)
                     response.status = HttpStatus.UNAUTHORIZED.value()
-                    writeProblem(json, request, response, HttpStatus.UNAUTHORIZED, "AUTH_UNAUTHENTICATED")
+                    writeSecurityProblem(json, request, response, HttpStatus.UNAUTHORIZED, "AUTH_UNAUTHENTICATED")
                 }
                 resource.accessDeniedHandler { request, response, error ->
                     denied.handle(request, response, error)
@@ -83,7 +85,7 @@ class ProfileSecurity {
                         response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "$challenge, scope=\"$scope\"")
                     }
                     val code = if (scope == null) "AUTH_FORBIDDEN" else "AUTH_INSUFFICIENT_SCOPE"
-                    writeProblem(json, request, response, HttpStatus.FORBIDDEN, code)
+                    writeSecurityProblem(json, request, response, HttpStatus.FORBIDDEN, code)
                 }
             }.build()
     }
@@ -112,27 +114,48 @@ class ProfileSecurity {
             MY_PRIVACY -> PRIVACY_WRITE_SCOPE
             else -> null
         }
+}
 
-    private fun writeProblem(
-        json: JsonMapper,
-        request: HttpServletRequest,
-        response: HttpServletResponse,
-        status: HttpStatus,
-        code: String,
-    ) {
-        val details = problem(status, code, request.requestURI)
-        response.contentType = MediaType.APPLICATION_PROBLEM_JSON_VALUE
-        json.writeValue(
-            response.outputStream,
-            mapOf(
-                "type" to details.type,
-                "title" to details.title,
-                "status" to details.status,
-                "instance" to details.instance,
-            ) +
-                details.properties.orEmpty(),
-        )
-    }
+internal fun writeSecurityProblem(
+    json: JsonMapper,
+    request: HttpServletRequest,
+    response: HttpServletResponse,
+    status: HttpStatus,
+    code: String,
+) {
+    val details = problem(status, code, request.requestURI)
+    response.contentType = MediaType.APPLICATION_PROBLEM_JSON_VALUE
+    json.writeValue(
+        response.outputStream,
+        mapOf(
+            "type" to details.type,
+            "title" to details.title,
+            "status" to details.status,
+            "instance" to details.instance,
+        ) +
+            details.properties.orEmpty(),
+    )
+}
+
+internal const val USER_SERVICE_AUDIENCE = "user-service"
+private const val CLOCK_SKEW_SECONDS = 60L
+
+internal fun hasUserServiceAudience(token: Jwt): Boolean {
+    val audience =
+        when (val claim = token.claims["aud"]) {
+            is String -> listOf(claim)
+            is Collection<*> -> claim
+            else -> emptyList<String>()
+        }
+    return USER_SERVICE_AUDIENCE in audience && audience.all { it is String }
+}
+
+internal fun hasValidTemporalMetadata(token: Jwt): Boolean {
+    val issued = token.issuedAt
+    val expires = token.expiresAt
+    val keyId = token.headers["kid"] as? String
+    return issued != null && expires != null && keyId?.isNotBlank() == true &&
+        expires.isAfter(issued) && !issued.isAfter(Instant.now().plusSeconds(CLOCK_SKEW_SECONDS))
 }
 
 private val imagePath = Regex("/api/v1/profiles/[^/]+/image")
@@ -144,30 +167,12 @@ private const val READ_SCOPE = "user.profile:read"
 private const val WRITE_SCOPE = "user.profile:write"
 
 internal object UserTokenValidator : OAuth2TokenValidator<Jwt> {
-    private const val CLOCK_SKEW_SECONDS = 60L
-
     override fun validate(token: Jwt): OAuth2TokenValidatorResult {
-        val audience =
-            when (val claim = token.claims["aud"]) {
-                is String -> listOf(claim)
-                is Collection<*> -> claim
-                else -> emptyList<String>()
-            }
         val userSubject = token.subject?.let(uuid7::matches) == true
-        val userAudience = "user-service" in audience && audience.all { it is String }
-        return if (userAudience && userSubject && validMetadata(token)) {
+        return if (hasUserServiceAudience(token) && userSubject && hasValidTemporalMetadata(token)) {
             OAuth2TokenValidatorResult.success()
         } else {
             OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token"))
         }
-    }
-
-    private fun validMetadata(token: Jwt): Boolean {
-        val issued = token.issuedAt
-        val expires = token.expiresAt
-        if (issued == null || expires == null) return false
-        val keyId = token.headers["kid"] as? String
-        return keyId?.isNotBlank() == true && expires.isAfter(issued) &&
-            !issued.isAfter(Instant.now().plusSeconds(CLOCK_SKEW_SECONDS))
     }
 }

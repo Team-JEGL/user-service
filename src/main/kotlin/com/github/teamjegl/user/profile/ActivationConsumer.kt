@@ -39,6 +39,9 @@ class ActivationConsumer(
             "Invalid activation timestamp"
         }
         validate(data.path("activationReason").isString) { "Missing activation reason" }
+        validate(data.path("activationReason").asString("") != "AI_PROVISIONED") {
+            "AI accounts must be provisioned synchronously"
+        }
         val correlationId = event.path("correlationid").asString("").takeIf(uuid7::matches)
         profiles.create(UUID.fromString(id), UUID.fromString(account), correlationId)
     }

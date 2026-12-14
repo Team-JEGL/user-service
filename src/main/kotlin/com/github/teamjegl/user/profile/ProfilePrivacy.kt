@@ -80,7 +80,7 @@ internal fun Profile.publicView(
             put("growth", growth)
         }
         if (badgeAllowed) put("representativeBadgeId", visibleEquipment.primarySlot()?.badgeId)
-        put("equipment", visibleEquipment)
+        put("equipment", visibleEquipment.publicCardEquipment())
         put("appearance", visibleEquipment.appearance())
     }
 

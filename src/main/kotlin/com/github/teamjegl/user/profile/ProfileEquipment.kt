@@ -57,6 +57,13 @@ data class ProfileAppearance(
     val titleStyleTitleId: UUID?,
 )
 
+data class PublicProfileEquipment(
+    val badgeSlotCount: Int = DEFAULT_BADGE_SLOT_COUNT,
+    val primarySlotIndex: Int = PRIMARY_BADGE_SLOT_INDEX,
+    val badgeSlots: List<EquippedBadgeSlot> = emptyList(),
+    val equippedTitle: EquippedTitle? = null,
+)
+
 data class ProfileEquipment(
     val version: Long = 0,
     val badgeSlotCount: Int = DEFAULT_BADGE_SLOT_COUNT,
@@ -75,6 +82,14 @@ data class ProfileEquipment(
             !includeBadges -> copy(badgeSlots = emptyList())
             else -> copy(badgeSlots = badgeSlots.filter { it.visibleTo(owner = false) })
         }
+
+    fun publicCardEquipment(): PublicProfileEquipment =
+        PublicProfileEquipment(
+            badgeSlotCount = badgeSlotCount,
+            primarySlotIndex = primarySlotIndex,
+            badgeSlots = badgeSlots,
+            equippedTitle = equippedTitle,
+        )
 
     fun appearance(): ProfileAppearance {
         val primary = primarySlot()

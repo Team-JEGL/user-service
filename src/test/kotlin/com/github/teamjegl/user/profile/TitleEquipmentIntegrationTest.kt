@@ -365,20 +365,38 @@ class TitleEquipmentIntegrationTest {
                 jsonPath("$.fields.representativeBadge") { value("PRIVATE") }
                 jsonPath("$.fields.level") { value("PRIVATE") }
             }
-        mvc
-            .get("$PROFILE_COLLECTION/${fixture.ownerId}") {
-                header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
-            }.andExpect {
-                status { isOk() }
-                jsonPath("$.level") { doesNotHaveJsonPath() }
-                jsonPath("$.growth") { doesNotHaveJsonPath() }
-                jsonPath("$.representativeBadgeId") { doesNotHaveJsonPath() }
-                jsonPath("$.equipment.badgeSlots") { isEmpty() }
-                jsonPath("$.equipment.equippedTitle.awardId") { value(fixture.titleAward.toString()) }
-                jsonPath("$.appearance.themeSource") { value("DEFAULT") }
-                jsonPath("$.appearance.themeBadgeAwardId") { isEmpty() }
-                jsonPath("$.appearance.titleStyleAwardId") { value(fixture.titleAward.toString()) }
-            }
+        val beforePrivateBadgeMutation =
+            mvc
+                .get("$PROFILE_COLLECTION/${fixture.ownerId}") {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
+                }.andExpect {
+                    status { isOk() }
+                    jsonPath("$.level") { doesNotHaveJsonPath() }
+                    jsonPath("$.growth") { doesNotHaveJsonPath() }
+                    jsonPath("$.representativeBadgeId") { doesNotHaveJsonPath() }
+                    jsonPath("$.equipment.version") { doesNotHaveJsonPath() }
+                    jsonPath("$.equipment.badgeSlots") { isEmpty() }
+                    jsonPath("$.equipment.equippedTitle.awardId") { value(fixture.titleAward.toString()) }
+                    jsonPath("$.appearance.themeSource") { value("DEFAULT") }
+                    jsonPath("$.appearance.themeBadgeAwardId") { isEmpty() }
+                    jsonPath("$.appearance.titleStyleAwardId") { value(fixture.titleAward.toString()) }
+                }.andReturn()
+                .response
+                .contentAsString
+        val searchBefore =
+            mvc
+                .get(PROFILE_COLLECTION) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
+                    param("query", "TitleCardUser")
+                }.andExpect {
+                    status { isOk() }
+                    jsonPath("$.items[0].equipment.version") { doesNotHaveJsonPath() }
+                }.andReturn()
+                .response
+                .contentAsString
+
+        assertPrivateBadgeMutationInvisible(fixture, beforePrivateBadgeMutation, searchBefore)
+
         mvc
             .get("$PROFILE_COLLECTION/${fixture.ownerId}") {
                 header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.ownerToken}")
@@ -386,9 +404,43 @@ class TitleEquipmentIntegrationTest {
                 status { isOk() }
                 jsonPath("$.growth.level") { value(1) }
                 jsonPath("$.representativeBadgeId") { value(fixture.badgeId.toString()) }
+                jsonPath("$.equipment.version") { doesNotHaveJsonPath() }
                 jsonPath("$.equipment.badgeSlots[0].awardId") { value(fixture.badgeAward.toString()) }
                 jsonPath("$.appearance.themeSource") { value("REPRESENTATIVE_BADGE") }
             }
+    }
+
+    private fun assertPrivateBadgeMutationInvisible(
+        fixture: CardPrivacyFixture,
+        cardBefore: String,
+        searchBefore: String,
+    ) {
+        // Mutating a PRIVATE badge must not change any visible field (including equipment) for other viewers.
+        patchEquipment(fixture.ownerToken, "*", """{"badgeSlots":[]}""").andExpect { status { isOk() } }
+        patchEquipment(
+            fixture.ownerToken,
+            "*",
+            """{"badgeSlots":[{"slotIndex":0,"awardId":"${fixture.badgeAward}"}]}""",
+        ).andExpect { status { isOk() } }
+        val cardAfter =
+            mvc
+                .get("$PROFILE_COLLECTION/${fixture.ownerId}") {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
+                }.andExpect { status { isOk() } }
+                .andReturn()
+                .response
+                .contentAsString
+        val searchAfter =
+            mvc
+                .get(PROFILE_COLLECTION) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
+                    param("query", "TitleCardUser")
+                }.andExpect { status { isOk() } }
+                .andReturn()
+                .response
+                .contentAsString
+        assertThat(cardAfter).isEqualTo(cardBefore)
+        assertThat(searchAfter).isEqualTo(searchBefore)
     }
 
     @Test

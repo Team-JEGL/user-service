@@ -54,6 +54,7 @@ data class Profile(
     val actorKind: ActorKind = ActorKind.HUMAN,
     val equipment: ProfileEquipment = ProfileEquipment(),
     val badgeCount: Int = 0,
+    @get:JsonIgnore val aiConfigVersion: Long? = null,
 ) {
     val imageUrl: String? get() = imageId?.let { PROFILE_IMAGE.replace("{userId}", userId.toString()) }
     val representativeBadgeId: UUID? get() = equipment.primarySlot()?.badgeId
@@ -252,15 +253,6 @@ class Profiles(
         return load(userId, "").also(outbox::updated)
     }
 
-    private fun requireMatch(
-        ifMatch: String?,
-        etag: String,
-    ) {
-        if (ifMatch != null && ifMatch.split(',').none { it.trim() in setOf("*", etag) }) {
-            throw ProfileProblem(HttpStatus.PRECONDITION_FAILED, "PRECONDITION_FAILED")
-        }
-    }
-
     private fun checkNicknameCooldown(changedAt: Instant?) {
         val availableAt = changedAt?.plus(NICKNAME_COOLDOWN_DAYS, ChronoUnit.DAYS) ?: return
         val now =
@@ -310,7 +302,17 @@ internal fun ResultSet.toProfile(): Profile {
         instant("privacy_updated_at") ?: createdAt,
         instant("nickname_changed_at"),
         ActorKind.valueOf(getString("actor_kind")),
+        aiConfigVersion = getObject("ai_config_version", Long::class.javaObjectType),
     )
+}
+
+internal fun requireMatch(
+    ifMatch: String?,
+    etag: String,
+) {
+    if (ifMatch != null && ifMatch.split(',').none { it.trim() in setOf("*", etag) }) {
+        throw ProfileProblem(HttpStatus.PRECONDITION_FAILED, "PRECONDITION_FAILED")
+    }
 }
 
 private fun ResultSet.instant(column: String): Instant? = getObject(column, OffsetDateTime::class.java)?.toInstant()

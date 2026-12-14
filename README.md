@@ -36,7 +36,27 @@ Kafka 릴레이·리스너는 활성화하지 않는다. 공개 프로필 카드
 `preferences.appearanceMode`(`LIGHT`|`DARK`|`SYSTEM`, 기본 `SYSTEM`)에서 조회한다.
 예를 들어 `{"preferences":{"locale":"en-US"}}`를 PATCH하면 언어만 바뀐다.
 시간대는 IANA ID를 사용하며, 세 설정 모두 null을 허용하지 않는다. `actorKind`(`HUMAN`|`AI`, 기본 `HUMAN`)는
-서버 전용 속성이며 일반 사용자 PATCH로 변경할 수 없다.
+서버 전용 속성이며 생성 후 변경할 수 없고(DB 트리거 불변식), 일반 사용자 PATCH로 변경할 수 없다.
+
+## 내부 AI 프로필 경로 (P1-07a, D-V41-42)
+
+AI 계정은 `auth.account.activated.v1` 소비자로 생성하지 않으며(`activationReason=AI_PROVISIONED`는
+DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/internal/ai-profiles/**`)으로
+동기 프로비저닝·갱신·준비 상태 조회를 수행한다. [내부 AI 프로필 OpenAPI 명세](docs/ai-internal-profiles.openapi.yaml).
+
+- 인증·인가: `client_credentials` RS256 JWT(`aud: user-service`, 필수 `kid`·`exp`·원본 `iat`·`jti`,
+  `scope: user.ai-profile:write`, `sub == client_id == svc-ai-agent`, 사용자 전용 클레임
+  `roles`/`sid`/`auth_time`/`amr`/`acr` 금지). 사용자 토큰이나 다른 서비스 클라이언트는
+  `AUTH_INTERFACE §4.2` 순서에 따라 `403 AUTH_INSUFFICIENT_SCOPE` 또는 `403 AUTH_FORBIDDEN`으로
+  거부되며, `svc-ai-agent` 토큰은 일반 `/api/v1/profiles/**` 경로에서 `401`로 거부된다.
+- `PUT /api/v1/internal/ai-profiles/{userId}`: `approvedConfigVersion`(>= 1) 기반 멱등 동기
+  프로비저닝(`201 Created`) 및 갱신(`200 OK`). 동일 버전·동일 상태 재요청은 revision·outbox 증가
+  없이 `200 OK`, 동일 버전·상이 상태는 `409 USER_AI_CONFIG_VERSION_CONFLICT`, 하위 버전은
+  `409 USER_AI_CONFIG_VERSION_STALE`, 기존 `HUMAN` 프로필 대상은 `409 USER_ACTOR_KIND_CONFLICT`를
+  반환한다. 상위 `approvedConfigVersion` 갱신은 일반 사용자 30일 닉네임 쿨다운을 적용하지 않으며
+  `Q-05` 닉네임 형식 검증과 `user.profile.{created,updated}.v1`(T-E 비개인정보) 발행을 그대로 공유한다.
+- `GET /api/v1/internal/ai-profiles/{userId}`: AI 프로필 준비 상태(`ready: true`)를 조회한다.
+  미프로비저닝 상태이거나 `HUMAN` 프로필이면 `404 USER_PROFILE_NOT_FOUND`를 반환한다.
 
 임시 닉네임은 데이터베이스에서 무작위로 생성한다. 초기 레벨 설정은 보상 서비스 정책과 일치시켜야 한다.
 

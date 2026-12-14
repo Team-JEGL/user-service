@@ -9,7 +9,6 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
-import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtDecoder
@@ -58,6 +57,9 @@ class TitleEquipmentIntegrationTest {
     private lateinit var profiles: Profiles
 
     @Autowired
+    private lateinit var aiProfiles: AiProfiles
+
+    @Autowired
     private lateinit var badgeOwnership: BadgeOwnership
 
     @Autowired
@@ -68,9 +70,6 @@ class TitleEquipmentIntegrationTest {
 
     @Autowired
     private lateinit var listenerRegistry: KafkaListenerEndpointRegistry
-
-    @Autowired
-    private lateinit var jdbc: JdbcClient
 
     @Autowired
     private lateinit var mvc: MockMvc
@@ -449,11 +448,16 @@ class TitleEquipmentIntegrationTest {
         val viewerId = newProfileId()
         val titleAward = newProfileId()
         val titleId = newProfileId()
-        profiles.create(newProfileId(), aiUserId)
-        jdbc
-            .sql("update profile set actor_kind = 'AI' where user_id = :id")
-            .param("id", aiUserId)
-            .update()
+        aiProfiles.upsert(
+            aiUserId,
+            AiProfileUpsertCommand(
+                approvedConfigVersion = 1L,
+                nickname = "AiTitleActor",
+                bio = null,
+                preferences = Preferences("ko-KR", "Asia/Seoul", AppearanceMode.SYSTEM),
+                searchable = true,
+            ),
+        )
         grantTitle(aiUserId, titleAward, titleId)
 
         val aiToken = "ai-title-actor"

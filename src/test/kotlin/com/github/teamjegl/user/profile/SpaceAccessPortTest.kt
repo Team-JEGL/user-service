@@ -51,24 +51,47 @@ class SpaceAccessPortTest {
     }
 
     @Test
-    fun `custom SpaceAccessPort bean overrides default configuration via ConditionalOnMissingBean`() {
-        val customProperties =
+    fun `explicit fail-closed provider cannot be bypassed by an ALLOW community client in either registration order`() {
+        val orders =
+            listOf(
+                arrayOf(AllowCommunityClientConfiguration::class.java, SpaceAccessConfiguration::class.java),
+                arrayOf(SpaceAccessConfiguration::class.java, AllowCommunityClientConfiguration::class.java),
+            )
+        val propertySets =
             listOf(
                 emptyArray(),
                 arrayOf("user.channel-profile.space-access.provider=fail-closed"),
-                arrayOf("user.channel-profile.space-access.provider=community-service"),
             )
-        customProperties.forEach { properties ->
+        orders.forEach { configs ->
+            propertySets.forEach { properties ->
+                ApplicationContextRunner()
+                    .withUserConfiguration(*configs)
+                    .withPropertyValues(*properties)
+                    .run { context ->
+                        assertThat(context).hasSingleBean(SpaceAccessPort::class.java)
+                        val port = context.getBean(SpaceAccessPort::class.java)
+                        assertThat(port).isInstanceOf(FailClosedSpaceAccessPort::class.java)
+                        assertFailClosed(port)
+                    }
+            }
+        }
+    }
+
+    @Test
+    fun `community-service provider delegates to CommunitySpaceAccessClient regardless of registration order`() {
+        val orders =
+            listOf(
+                arrayOf(AllowCommunityClientConfiguration::class.java, SpaceAccessConfiguration::class.java),
+                arrayOf(SpaceAccessConfiguration::class.java, AllowCommunityClientConfiguration::class.java),
+            )
+        orders.forEach { configs ->
             ApplicationContextRunner()
-                .withUserConfiguration(
-                    CustomSpaceAccessConfiguration::class.java,
-                    SpaceAccessConfiguration::class.java,
-                ).withPropertyValues(*properties)
+                .withUserConfiguration(*configs)
+                .withPropertyValues("user.channel-profile.space-access.provider=community-service")
                 .run { context ->
                     assertThat(context).hasSingleBean(SpaceAccessPort::class.java)
                     val port = context.getBean(SpaceAccessPort::class.java)
-                    assertThat(port).isNotInstanceOf(FailClosedSpaceAccessPort::class.java)
-                    assertThat(port).isNotInstanceOf(UnwiredCommunitySpaceAccessPort::class.java)
+                    assertThat(port).isInstanceOf(DelegatingCommunitySpaceAccessPort::class.java)
                     val result =
                         port.decideSpaceAccess(
                             SpaceAccessRequest(
@@ -83,6 +106,15 @@ class SpaceAccessPortTest {
                     assertThat(result.visibilityCeiling).isEqualTo(SpaceVisibilityCeiling.PUBLIC)
                 }
         }
+    }
+
+    @Test
+    fun `unsupported space-access provider value fails fast at startup`() {
+        contextRunner
+            .withPropertyValues("user.channel-profile.space-access.provider=allow-all")
+            .run { context ->
+                assertThat(context).hasFailed()
+            }
     }
 
     @Test
@@ -190,10 +222,10 @@ class SpaceAccessPortTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    class CustomSpaceAccessConfiguration {
+    class AllowCommunityClientConfiguration {
         @Bean
-        fun customSpaceAccessPort(): SpaceAccessPort =
-            SpaceAccessPort {
+        fun allowCommunitySpaceAccessClient(): CommunitySpaceAccessClient =
+            CommunitySpaceAccessClient {
                 SpaceAccessResult(
                     decision = SpaceAccessDecision.ALLOW,
                     reasonCode = SpaceAccessReasonCode.MEMBER_PERMITTED,

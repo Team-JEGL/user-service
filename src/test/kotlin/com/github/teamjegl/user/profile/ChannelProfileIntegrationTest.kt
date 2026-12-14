@@ -67,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap
         "storage.profile-images.access-key=test-access",
         "storage.profile-images.secret-key=test-secret",
         "storage.profile-images.presign-ttl=PT1M",
+        "user.channel-profile.space-access.provider=community-service",
     ],
 )
 @Testcontainers
@@ -185,11 +186,18 @@ class ChannelProfileIntegrationTest {
         val ownerToken = userToken(userId)
         val initialOutbox = outboxCount(userId)
 
-        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""", "\"$userId-$channelId-99\"").andExpect {
+        val initialEtag =
+            getOwnChannel(ownerToken, channelId)
+                .andExpect { status { isOk() } }
+                .andReturn()
+                .response
+                .getHeader(HttpHeaders.ETAG)!!
+
+        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""", "\"stale-etag\"").andExpect {
             status { isPreconditionFailed() }
             jsonPath("$.code") { value("PRECONDITION_FAILED") }
         }
-        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"INHERIT"}}""", "\"$userId-$channelId-0\"").andExpect {
+        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"INHERIT"}}""", initialEtag).andExpect {
             status { isOk() }
             jsonPath("$.revision") { value(0) }
         }
@@ -201,12 +209,12 @@ class ChannelProfileIntegrationTest {
                 ownerToken,
                 channelId,
                 """{"bio":{"mode":"OVERRIDE","value":"Secret channel bio"}}""",
-                "\"$userId-$channelId-0\"",
+                initialEtag,
             ).andExpect { status { isOk() } }
                 .andReturn()
                 .response
                 .getHeader(HttpHeaders.ETAG)!!
-        assertThat(firstEtag).isEqualTo("\"$userId-$channelId-1\"")
+        assertThat(firstEtag).isNotEqualTo(initialEtag)
         assertThat(outboxCount(userId)).isEqualTo(initialOutbox + 1)
 
         val latestPayload = latestOutboxPayload(userId)
@@ -225,11 +233,34 @@ class ChannelProfileIntegrationTest {
         }
         assertThat(outboxCount(userId)).isEqualTo(initialOutbox + 1)
 
-        putOwnChannelImage(ownerToken, channelId, pngBytes, "\"$userId-$channelId-0\"").andExpect {
+        verifyGlobalMutationInvalidatesOwnerEtag(ownerToken, channelId, initialEtag, firstEtag)
+        assertThat(storage.objects).isEmpty()
+    }
+
+    private fun verifyGlobalMutationInvalidatesOwnerEtag(
+        ownerToken: String,
+        channelId: UUID,
+        initialEtag: String,
+        firstEtag: String,
+    ) {
+        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""", initialEtag).andExpect {
             status { isPreconditionFailed() }
             jsonPath("$.code") { value("PRECONDITION_FAILED") }
         }
-        assertThat(storage.objects).isEmpty()
+        mvc
+            .patch("/api/v1/profiles/me") {
+                header(HttpHeaders.AUTHORIZATION, "Bearer $ownerToken")
+                contentType = MERGE_PATCH
+                content = """{"nickname":"UpdatedBaseNick"}"""
+            }.andExpect { status { isOk() } }
+        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""", firstEtag).andExpect {
+            status { isPreconditionFailed() }
+            jsonPath("$.code") { value("PRECONDITION_FAILED") }
+        }
+        putOwnChannelImage(ownerToken, channelId, pngBytes, firstEtag).andExpect {
+            status { isPreconditionFailed() }
+            jsonPath("$.code") { value("PRECONDITION_FAILED") }
+        }
     }
 
     @Test
@@ -254,16 +285,45 @@ class ChannelProfileIntegrationTest {
             """{"displayName":{"mode":"OVERRIDE","value":"ChanPeerName"},"bio":{"mode":"CLEAR"}}""",
         ).andExpect { status { isOk() } }
 
-        getResolvedChannel(viewerToken, ownerId, channelId).andExpect {
-            status { isOk() }
-            jsonPath("$.displayName") { value("ChanPeerName") }
-            jsonPath("$.bio") { doesNotExist() }
-            jsonPath("$.sources.displayName") { value("OVERRIDE") }
-            jsonPath("$.sources.bio") { doesNotExist() }
-        }
-
+        verifyHiddenMutationKeepsViewerEtag(ownerId, channelId, ownerToken, viewerToken)
         verifyFailClosedCeiling(ownerId, channelId, ownerToken, viewerToken, SpaceVisibilityCeiling.PRIVATE)
         verifyFailClosedCeiling(ownerId, channelId, ownerToken, viewerToken, visibilityCeiling = null)
+    }
+
+    private fun verifyHiddenMutationKeepsViewerEtag(
+        ownerId: UUID,
+        channelId: UUID,
+        ownerToken: String,
+        viewerToken: String,
+    ) {
+        val viewerEtagBefore =
+            getResolvedChannel(viewerToken, ownerId, channelId)
+                .andExpect {
+                    status { isOk() }
+                    jsonPath("$.displayName") { value("ChanPeerName") }
+                    jsonPath("$.bio") { doesNotExist() }
+                    jsonPath("$.sources.displayName") { value("OVERRIDE") }
+                    jsonPath("$.sources.bio") { doesNotExist() }
+                }.andReturn()
+                .response
+                .getHeader(HttpHeaders.ETAG)!!
+        val ownerEtag =
+            getResolvedChannel(ownerToken, ownerId, channelId)
+                .andExpect { status { isOk() } }
+                .andReturn()
+                .response
+                .getHeader(HttpHeaders.ETAG)!!
+        assertThat(viewerEtagBefore).isNotEqualTo(ownerEtag)
+
+        patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"OVERRIDE","value":"Hidden bio"}}""")
+            .andExpect { status { isOk() } }
+        val viewerEtagAfter =
+            getResolvedChannel(viewerToken, ownerId, channelId)
+                .andExpect { status { isOk() } }
+                .andReturn()
+                .response
+                .getHeader(HttpHeaders.ETAG)!!
+        assertThat(viewerEtagAfter).isEqualTo(viewerEtagBefore)
     }
 
     @Test
@@ -348,6 +408,10 @@ class ChannelProfileIntegrationTest {
             status { isUnsupportedMediaType() }
             jsonPath("$.code") { value("PROFILE_IMAGE_UNSUPPORTED_FORMAT") }
         }
+        putOwnChannelImage(ownerToken, channelId, ByteArray(PROFILE_IMAGE_MAX_BYTES + 1)).andExpect {
+            status { isContentTooLarge() }
+            jsonPath("$.code") { value("PROFILE_IMAGE_TOO_LARGE") }
+        }
         storage.uploadFailure = SdkClientException.create("s3 down")
         putOwnChannelImage(ownerToken, channelId, pngBytes).andExpect {
             status { isServiceUnavailable() }
@@ -362,23 +426,31 @@ class ChannelProfileIntegrationTest {
         viewerToken: String,
         visibilityCeiling: SpaceVisibilityCeiling?,
     ) {
+        val expectedReason =
+            if (visibilityCeiling == null) {
+                SpaceAccessReasonCode.UNDETERMINED.name
+            } else {
+                SpaceAccessReasonCode.PERMISSION_MISSING.name
+            }
+        val missingUserId = newProfileId()
         allowAccess(visibilityCeiling)
-        getResolvedChannel(viewerToken, ownerId, channelId).andExpect {
-            status { isOk() }
-            jsonPath("$.displayName") { doesNotExist() }
-            jsonPath("$.imageUrl") { doesNotExist() }
-            jsonPath("$.bio") { doesNotExist() }
-            jsonPath("$.sources.displayName") { doesNotExist() }
-        }
-        getChannelImage(viewerToken, ownerId, channelId).andExpect {
-            status { isNotFound() }
-            jsonPath("$.code") { value("PROFILE_IMAGE_NOT_FOUND") }
+        listOf(ownerId, missingUserId).forEach { targetId ->
+            getResolvedChannel(viewerToken, targetId, channelId).andExpect {
+                status { isForbidden() }
+                jsonPath("$.code") { value("CHANNEL_ACCESS_DENIED") }
+                jsonPath("$.reasonCode") { value(expectedReason) }
+            }
+            getChannelImage(viewerToken, targetId, channelId).andExpect {
+                status { isForbidden() }
+                jsonPath("$.code") { value("CHANNEL_ACCESS_DENIED") }
+                jsonPath("$.reasonCode") { value(expectedReason) }
+            }
         }
         getResolvedChannel(ownerToken, ownerId, channelId).andExpect {
             status { isOk() }
             jsonPath("$.displayName") { value("ChanPeerName") }
-            jsonPath("$.bio") { value(null) }
-            jsonPath("$.sources.bio") { value("CLEAR") }
+            jsonPath("$.bio") { value("Hidden bio") }
+            jsonPath("$.sources.bio") { value("OVERRIDE") }
         }
     }
 
@@ -798,7 +870,6 @@ private fun signChannelTestToken(
 @TestConfiguration(proxyBeanMethods = false)
 internal class ChannelProfileTestPorts {
     @Bean
-    @Primary
     fun stubSpaceAccessPort(): StubSpaceAccessPort = StubSpaceAccessPort()
 
     @Bean
@@ -806,7 +877,7 @@ internal class ChannelProfileTestPorts {
     fun inMemoryProfileImageStorage(): InMemoryProfileImageStorage = InMemoryProfileImageStorage()
 }
 
-internal class StubSpaceAccessPort : SpaceAccessPort {
+internal class StubSpaceAccessPort : CommunitySpaceAccessClient {
     private val failClosed = FailClosedSpaceAccessPort()
 
     @Volatile

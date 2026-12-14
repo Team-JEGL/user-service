@@ -54,7 +54,7 @@ class ChannelProfileController(
         return ResponseEntity
             .noContent()
             .cacheControl(CacheControl.noStore())
-            .eTag(updated.etag())
+            .eTag(updated.etag)
             .build()
     }
 
@@ -133,17 +133,17 @@ class AiChannelProfileController(
         return ResponseEntity
             .noContent()
             .cacheControl(CacheControl.noStore())
-            .eTag(updated.etag())
+            .eTag(updated.etag)
             .build()
     }
 }
 
-private fun ownerResponse(snapshot: ChannelProfileSnapshot): ResponseEntity<ChannelProfileSnapshot> =
+private fun ownerResponse(result: ChannelProfileOwnerResponse): ResponseEntity<ChannelProfileSnapshot> =
     ResponseEntity
         .ok()
         .cacheControl(CacheControl.noStore())
-        .eTag(snapshot.etag())
-        .body(snapshot)
+        .eTag(result.etag)
+        .body(result.snapshot)
 
 private fun parseUuid7(raw: String): UUID {
     if (!uuid7.matches(raw)) invalid()

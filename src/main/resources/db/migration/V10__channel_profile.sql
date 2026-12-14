@@ -13,7 +13,7 @@ create table channel_profile (
     bio_mode varchar(16) not null default 'INHERIT'
         check (bio_mode in ('INHERIT', 'OVERRIDE', 'CLEAR')),
     bio varchar(1000),
-    -- Reserved for C1-P02 (channel leave/close retention policy). Must remain NULL until C1-P02 is finalized.
+    -- Reserved for C1-P02 (channel leave/close retention policy). Left NULL by the API before C1-P02 is finalized; non-blank when populated later.
     retention_policy_key varchar(64),
     revision bigint not null default 0 check (revision >= 0),
     created_at timestamptz not null default current_timestamp,

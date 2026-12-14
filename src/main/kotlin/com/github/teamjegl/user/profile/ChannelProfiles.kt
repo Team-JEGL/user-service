@@ -12,9 +12,12 @@ import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import software.amazon.awssdk.core.exception.SdkException
 import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.temporal.ChronoUnit
+import java.util.HexFormat
 import java.util.UUID
 
 internal data class ChannelProfileWritePayload(
@@ -122,17 +125,18 @@ class ChannelProfiles internal constructor(
     private val outbox: ProfileOutbox,
     private val spaceAccess: SpaceAccessPort,
     private val viewerRelation: ProfileViewerRelationPort,
+    private val json: JsonMapper,
 ) {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getOwn(
         userId: UUID,
         channelId: UUID,
         aiOnly: Boolean = false,
-    ): ChannelProfileSnapshot {
+    ): ChannelProfileOwnerResponse {
         requireSpaceAccess(userId, channelId, SpaceAccessAction.CHANNEL_PROFILE_READ)
         val profile = requireProfileForRead(userId, aiOnly)
         val record = store.loadRecord(userId, channelId, "")
-        return record.toOwnerSnapshot(profile)
+        return ownerSnapshotResponse(json, record, profile)
     }
 
     @Transactional
@@ -142,18 +146,19 @@ class ChannelProfiles internal constructor(
         ifMatch: String?,
         body: JsonNode,
         aiOnly: Boolean = false,
-    ): ChannelProfileSnapshot {
+    ): ChannelProfileOwnerResponse {
         requireSpaceAccess(userId, channelId, SpaceAccessAction.CHANNEL_PROFILE_WRITE)
         val request = ChannelProfilePatch.parse(body)
         val profile = requireProfileForWrite(userId, aiOnly)
         val current = store.loadRecord(userId, channelId, " for update")
-        requireMatch(ifMatch, current.etag())
+        val currentResponse = ownerSnapshotResponse(json, current, profile)
+        requireMatch(ifMatch, currentResponse.etag)
         val next = current.applyPatch(request)
-        if (!next.changed) return current.toOwnerSnapshot(profile)
+        if (!next.changed) return currentResponse
         if (next.displayNameChanged) checkDisplayNameCooldown(current.displayNameChangedAt)
         val saved = store.upsert(next.payload)
         outbox.updated(userId, requireNotNull(saved.updatedAt))
-        return saved.toOwnerSnapshot(profile)
+        return ownerSnapshotResponse(json, saved, profile)
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -163,10 +168,15 @@ class ChannelProfiles internal constructor(
         viewerId: UUID,
     ): ResolvedChannelProfileSnapshot {
         val decision = requireSpaceAccess(viewerId, channelId, SpaceAccessAction.CHANNEL_PROFILE_READ)
+        requireCeilingForViewer(userId, viewerId, decision.visibilityCeiling)
         val profile = requireProfileForRead(userId, aiOnly = false)
         val record = store.loadRecord(userId, channelId, "")
         val follower = userId != viewerId && viewerRelation.isFollower(userId, viewerId)
-        return record.toResolvedPublicSnapshot(profile, viewerId, follower, decision.visibilityCeiling)
+        val body = record.toResolvedPublicBody(profile, viewerId, follower, decision.visibilityCeiling)
+        return ResolvedChannelProfileSnapshot(
+            etag = strongRepresentationEtag(json, body),
+            body = body,
+        )
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -176,9 +186,9 @@ class ChannelProfiles internal constructor(
         ifMatch: String?,
         aiOnly: Boolean,
     ) {
-        requireProfileForWrite(userId, aiOnly, lock = "")
+        val profile = requireProfileForWrite(userId, aiOnly, lock = "")
         val current = store.loadRecord(userId, channelId, "")
-        requireMatch(ifMatch, current.etag())
+        requireMatch(ifMatch, ownerSnapshotResponse(json, current, profile).etag)
     }
 
     @Transactional
@@ -188,10 +198,10 @@ class ChannelProfiles internal constructor(
         imageId: UUID,
         ifMatch: String?,
         aiOnly: Boolean,
-    ): ChannelProfileSnapshot {
+    ): ChannelProfileOwnerResponse {
         val profile = requireProfileForWrite(userId, aiOnly)
         val current = store.loadRecord(userId, channelId, " for update")
-        requireMatch(ifMatch, current.etag())
+        requireMatch(ifMatch, ownerSnapshotResponse(json, current, profile).etag)
         val saved =
             store.upsert(
                 ChannelProfileWritePayload(
@@ -207,7 +217,7 @@ class ChannelProfiles internal constructor(
                 ),
             )
         outbox.updated(userId, requireNotNull(saved.updatedAt))
-        return saved.toOwnerSnapshot(profile)
+        return ownerSnapshotResponse(json, saved, profile)
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -217,16 +227,12 @@ class ChannelProfiles internal constructor(
         viewerId: UUID,
     ): UUID {
         val decision = requireSpaceAccess(viewerId, channelId, SpaceAccessAction.CHANNEL_PROFILE_READ)
+        requireCeilingForViewer(userId, viewerId, decision.visibilityCeiling)
         val profile = requireProfileForRead(userId, aiOnly = false)
         val record = store.loadRecord(userId, channelId, "")
         val owner = userId == viewerId
         val follower = !owner && viewerRelation.isFollower(userId, viewerId)
-        val imageAllowed =
-            owner ||
-                (
-                    ceilingAllowsNonOwner(decision.visibilityCeiling) &&
-                        profile.visibility.image.visibleTo(owner = false, follower = follower)
-                )
+        val imageAllowed = owner || profile.visibility.image.visibleTo(owner = false, follower = follower)
         val imageId = record.resolveImageId(profile)
         if (!imageAllowed || imageId == null) {
             throw ProfileProblem(HttpStatus.NOT_FOUND, "PROFILE_IMAGE_NOT_FOUND")
@@ -306,6 +312,45 @@ class ChannelProfiles internal constructor(
     }
 }
 
+private fun requireCeilingForViewer(
+    targetUserId: UUID,
+    viewerId: UUID,
+    visibilityCeiling: SpaceVisibilityCeiling?,
+) {
+    if (targetUserId == viewerId || ceilingAllowsNonOwner(visibilityCeiling)) return
+    val reason =
+        if (visibilityCeiling == null) {
+            SpaceAccessReasonCode.UNDETERMINED
+        } else {
+            SpaceAccessReasonCode.PERMISSION_MISSING
+        }
+    throw ProfileProblem(
+        HttpStatus.FORBIDDEN,
+        "CHANNEL_ACCESS_DENIED",
+        mapOf("reasonCode" to reason.name),
+    )
+}
+
+private fun ownerSnapshotResponse(
+    json: JsonMapper,
+    record: ChannelProfileRecord,
+    profile: Profile,
+): ChannelProfileOwnerResponse {
+    val snapshot = record.toOwnerSnapshot(profile)
+    return ChannelProfileOwnerResponse(
+        etag = strongRepresentationEtag(json, snapshot),
+        snapshot = snapshot,
+    )
+}
+
+private fun strongRepresentationEtag(
+    json: JsonMapper,
+    payload: Any,
+): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(payload))
+    return "\"${HexFormat.of().formatHex(digest)}\""
+}
+
 @Service
 class ChannelProfileImages(
     private val channelProfiles: ChannelProfiles,
@@ -317,7 +362,7 @@ class ChannelProfileImages(
         ifMatch: String?,
         bytes: ByteArray,
         aiOnly: Boolean = false,
-    ): ChannelProfileSnapshot {
+    ): ChannelProfileOwnerResponse {
         channelProfiles.requireSpaceAccess(userId, channelId, SpaceAccessAction.CHANNEL_PROFILE_WRITE)
         val (format, length) =
             ProfileImageFormat.entries.firstNotNullOfOrNull { format ->

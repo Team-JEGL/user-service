@@ -11,17 +11,19 @@ info:
     users, with service-only write/owner-read endpoints under `/api/v1/internal/ai-profiles/...`.
 
     Membership verification and channel visibility-ceiling enforcement are abstracted behind
-    `SpaceAccessPort.decideSpaceAccess` (P1-08 part B will wire community-service). Until
-    community-service is connected, the default bean (`FailClosedSpaceAccessPort`, selected by
-    `user.channel-profile.space-access.provider=fail-closed`, which is also the default when unset)
-    fails closed by denying every channel read and write with HTTP 403 `CHANNEL_ACCESS_DENIED` and
+    `SpaceAccessPort.decideSpaceAccess` (P1-08 part B will wire a `CommunitySpaceAccessClient`
+    adapter to community-service). Provider selection is explicit and bean-order independent:
+    `user.channel-profile.space-access.provider=fail-closed` (the default when unset) always
+    activates `FailClosedSpaceAccessPort`—even if a `CommunitySpaceAccessClient` bean is present—and
+    denies every channel read and write with HTTP 403 `CHANNEL_ACCESS_DENIED` and
     `reasonCode: UNDETERMINED`. Setting `user.channel-profile.space-access.provider=community-service`
-    without registering a concrete `SpaceAccessPort` client bean activates
+    without registering a concrete `CommunitySpaceAccessClient` bean activates
     `UnwiredCommunitySpaceAccessPort`, which also fails closed (`DENY` / `UNDETERMINED`) so
     flipping the flag never fails open. Any runtime exception from `SpaceAccessPort` also fails
-    closed to `DENY` / `UNDETERMINED`. For non-owner resolved reads, a `null` or `PRIVATE`
-    `visibilityCeiling` fails closed (omitting visibility-gated fields and returning 404
-    `PROFILE_IMAGE_NOT_FOUND` on image reads).
+    closed to `DENY` / `UNDETERMINED`. For non-owner resolved reads (profile and image), a `null`
+    or `PRIVATE` `visibilityCeiling` fails closed before querying profile tables, returning HTTP 403
+    `CHANNEL_ACCESS_DENIED` (`UNDETERMINED` or `PERMISSION_MISSING`) independent of target profile
+    existence.
 paths:
   /api/v1/profiles/me/channels/{channelId}:
     parameters:
@@ -34,7 +36,8 @@ paths:
         `ALLOW` decision for `CHANNEL_PROFILE_READ`. Returns both raw override states and the
         owner's resolved channel profile (falling back to the base profile for `INHERIT` fields).
         When no override row has been persisted yet, returns a virtual `INHERIT` snapshot with
-        `revision: 0`, `createdAt: null`, `updatedAt: null`, and `ETag: "{userId}-{channelId}-0"`.
+        `revision: 0`, `createdAt: null`, `updatedAt: null`, and a strong `ETag` derived from the
+        complete owner snapshot representation.
       x-required-scope: user.profile:read
       security:
         - userBearer: []
@@ -185,13 +188,15 @@ paths:
         `ALLOW` decision for `CHANNEL_PROFILE_READ` on the viewer. Applies identically to `HUMAN`
         and `AI` target users. Resolves `displayName`, `imageUrl`, and `bio` according to
         `INHERIT` / `OVERRIDE` / `CLEAR` rules (`CLEAR` resolves to `null` without falling back
-        to the base profile). For non-owner viewers, visibility-gated fields (`displayName`,
-        `imageUrl`, `bio`, `level`, `growth`, `representativeBadgeId`, and corresponding keys in
-        `sources`) require both a non-restrictive `visibilityCeiling` (`PUBLIC` or `MEMBERS_ONLY`;
-        `null` and `PRIVATE` fail closed) and the target user's per-field privacy setting
-        (evaluating `FOLLOWERS` via `ProfileViewerRelationPort`). Hidden fields are omitted from
-        the JSON object. Returns a composite `ETag` covering both the base profile revision and
-        channel override revision.
+        to the base profile). For non-owner viewers, a `null` or `PRIVATE` `visibilityCeiling`
+        fails closed with `403 CHANNEL_ACCESS_DENIED` (`UNDETERMINED` or `PERMISSION_MISSING`)
+        before checking target profile existence. Under `PUBLIC` or `MEMBERS_ONLY` ceilings,
+        visibility-gated fields (`displayName`, `imageUrl`, `bio`, `level`, `growth`,
+        `representativeBadgeId`, and corresponding keys in `sources`) are filtered by the target
+        user's per-field privacy setting (evaluating `FOLLOWERS` via `ProfileViewerRelationPort`).
+        Hidden fields are omitted from the JSON object. Returns a strong `ETag` derived strictly
+        from the visible JSON representation so hidden mutations and row existence are never
+        disclosed.
       x-required-scope: user.profile.public:read
       security:
         - userBearer: []
@@ -227,11 +232,12 @@ paths:
         Requires a user bearer JWT with scope `user.profile:read` and a `SpaceAccessPort`
         `ALLOW` decision for `CHANNEL_PROFILE_READ` on the viewer. Applies identically to `HUMAN`
         and `AI` target users. Resolves the image by `avatar.mode` (`OVERRIDE` -> channel avatar,
-        `INHERIT` -> base profile avatar, `CLEAR` -> none). Returns `404 PROFILE_IMAGE_NOT_FOUND`
-        when the resolved image is absent (`CLEAR` or no uploaded image) or hidden from a
-        non-owner viewer by `visibilityCeiling` (`null`/`PRIVATE` fail closed) or image privacy
-        settings. Returns raw image bytes with detected `Content-Type`, `Cache-Control: no-store`,
-        and `X-Content-Type-Options: nosniff`.
+        `INHERIT` -> base profile avatar, `CLEAR` -> none). For non-owner viewers, a `null` or
+        `PRIVATE` `visibilityCeiling` fails closed with `403 CHANNEL_ACCESS_DENIED` before checking
+        target profile existence. Returns `404 PROFILE_IMAGE_NOT_FOUND` when the resolved image is
+        absent (`CLEAR` or no uploaded image) or hidden by image privacy settings. Returns raw image
+        bytes with detected `Content-Type`, `Cache-Control: no-store`, and
+        `X-Content-Type-Options: nosniff` (no `ETag`).
       x-required-scope: user.profile:read
       security:
         - userBearer: []
@@ -464,20 +470,20 @@ components:
       in: header
       required: false
       description: >-
-        Optional strong ETag from a prior channel profile snapshot
-        (`"{userId}-{channelId}-{revision}"`; unpersisted channels have `revision` 0).
-        Mismatches return `412 PRECONDITION_FAILED`.
+        Optional strong ETag from a prior owner channel profile snapshot (SHA-256 validator over
+        the complete owner snapshot representation, covering both inherited base fields and channel
+        overrides). Mismatches return `412 PRECONDITION_FAILED`.
       schema:
         type: string
   headers:
     OwnerChannelProfileETag:
-      description: Strong ETag formatted as `"{userId}-{channelId}-{revision}"`.
+      description: Strong quoted SHA-256 ETag derived from the complete owner snapshot JSON representation.
       schema:
         type: string
     ResolvedChannelProfileETag:
       description: >-
-        Strong composite ETag formatted as
-        `"{userId}-{channelId}-{profileRevision}-{channelRevision}"`.
+        Strong quoted SHA-256 ETag derived solely from the viewer-filtered resolved JSON
+        representation (never exposes raw database revisions or hidden mutations).
       schema:
         type: string
     NoStore:
@@ -797,9 +803,10 @@ components:
         growth:
           $ref: "#/components/schemas/Growth"
         representativeBadgeId:
+          type: string
+          format: uuid
+          pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           nullable: true
-          allOf:
-            - $ref: "#/components/schemas/Uuid7"
         equipment:
           type: object
         appearance:
@@ -901,9 +908,10 @@ components:
           $ref: "#/components/schemas/Growth"
           description: Present when level visibility allows the viewer.
         representativeBadgeId:
+          type: string
+          format: uuid
+          pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           nullable: true
-          allOf:
-            - $ref: "#/components/schemas/Uuid7"
           description: Present when representative badge visibility allows the viewer.
         equipment:
           type: object

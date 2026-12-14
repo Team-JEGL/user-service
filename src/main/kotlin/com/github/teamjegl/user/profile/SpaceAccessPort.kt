@@ -1,7 +1,7 @@
 package com.github.teamjegl.user.profile
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.beans.factory.ObjectProvider
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import java.util.UUID
@@ -72,6 +72,33 @@ fun interface SpaceAccessPort {
 }
 
 /**
+ * Extension point for a concrete community-service client adapter (P1-08 part B).
+ * Even when a client bean is present in the Spring context, it is ONLY invoked when
+ * `user.channel-profile.space-access.provider=community-service` is explicitly configured;
+ * `fail-closed` mode can never be bypassed by bean registration order.
+ */
+fun interface CommunitySpaceAccessClient {
+    fun decideSpaceAccess(request: SpaceAccessRequest): SpaceAccessResult
+}
+
+enum class SpaceAccessProvider(
+    val configValue: String,
+) {
+    FAIL_CLOSED("fail-closed"),
+    COMMUNITY_SERVICE("community-service"),
+    ;
+
+    companion object {
+        fun fromConfig(raw: String): SpaceAccessProvider =
+            entries.firstOrNull { it.configValue == raw.trim() }
+                ?: throw IllegalArgumentException(
+                    "Unsupported user.channel-profile.space-access.provider='$raw' " +
+                        "(expected 'fail-closed' or 'community-service')",
+                )
+    }
+}
+
+/**
  * Default fail-closed implementation used while community-service is not connected.
  * Denies every channel write and read with UNDETERMINED unless access is explicitly confirmed.
  */
@@ -85,8 +112,8 @@ class FailClosedSpaceAccessPort : SpaceAccessPort {
 }
 
 /**
- * Placeholder bean activated when `user.channel-profile.space-access.provider=community-service`
- * is configured before a concrete community-service client bean is registered.
+ * Fallback implementation used when `user.channel-profile.space-access.provider=community-service`
+ * is configured before a concrete [CommunitySpaceAccessClient] bean is wired.
  * Continues to fail closed so flipping the flag without a client adapter never fails open.
  */
 class UnwiredCommunitySpaceAccessPort : SpaceAccessPort {
@@ -98,24 +125,34 @@ class UnwiredCommunitySpaceAccessPort : SpaceAccessPort {
         )
 }
 
+/**
+ * Order-independent adapter wrapper delegating to the wired [CommunitySpaceAccessClient].
+ */
+internal class DelegatingCommunitySpaceAccessPort(
+    private val client: CommunitySpaceAccessClient,
+) : SpaceAccessPort {
+    override fun decideSpaceAccess(request: SpaceAccessRequest): SpaceAccessResult = client.decideSpaceAccess(request)
+}
+
 @Configuration(proxyBeanMethods = false)
 class SpaceAccessConfiguration {
     @Bean
-    @ConditionalOnMissingBean(SpaceAccessPort::class)
-    @ConditionalOnProperty(
-        prefix = "user.channel-profile.space-access",
-        name = ["provider"],
-        havingValue = "fail-closed",
-        matchIfMissing = true,
-    )
-    fun failClosedSpaceAccessPort(): SpaceAccessPort = FailClosedSpaceAccessPort()
+    fun spaceAccessPort(
+        @Value("\${user.channel-profile.space-access.provider:fail-closed}") rawProvider: String,
+        communityClientProvider: ObjectProvider<CommunitySpaceAccessClient>,
+    ): SpaceAccessPort =
+        when (SpaceAccessProvider.fromConfig(rawProvider)) {
+            SpaceAccessProvider.FAIL_CLOSED -> {
+                FailClosedSpaceAccessPort()
+            }
 
-    @Bean
-    @ConditionalOnMissingBean(SpaceAccessPort::class)
-    @ConditionalOnProperty(
-        prefix = "user.channel-profile.space-access",
-        name = ["provider"],
-        havingValue = "community-service",
-    )
-    fun unwiredCommunitySpaceAccessPort(): SpaceAccessPort = UnwiredCommunitySpaceAccessPort()
+            SpaceAccessProvider.COMMUNITY_SERVICE -> {
+                val client = communityClientProvider.ifUnique
+                if (client != null) {
+                    DelegatingCommunitySpaceAccessPort(client)
+                } else {
+                    UnwiredCommunitySpaceAccessPort()
+                }
+            }
+        }
 }

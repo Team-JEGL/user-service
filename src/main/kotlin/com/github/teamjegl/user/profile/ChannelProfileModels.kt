@@ -77,9 +77,12 @@ data class ChannelProfileSnapshot(
     val revision: Long,
     val createdAt: Instant?,
     val updatedAt: Instant?,
-) {
-    fun etag(): String = channelProfileEtag(userId, channelId, revision)
-}
+)
+
+data class ChannelProfileOwnerResponse(
+    val etag: String,
+    val snapshot: ChannelProfileSnapshot,
+)
 
 data class ResolvedChannelProfileSnapshot(
     val etag: String,
@@ -103,8 +106,6 @@ internal data class ChannelProfileRecord(
     val updatedAt: Instant? = null,
     @get:JsonIgnore val persisted: Boolean = false,
 ) {
-    fun etag(): String = channelProfileEtag(userId, channelId, revision)
-
     fun channelImageUrl(): String? = avatarImageId?.let { channelImagePath(userId, channelId) }
 
     fun toOwnerSnapshot(profile: Profile): ChannelProfileSnapshot {
@@ -167,23 +168,20 @@ internal data class ChannelProfileRecord(
             FieldOverrideMode.CLEAR -> null
         }
 
-    fun toResolvedPublicSnapshot(
+    fun toResolvedPublicBody(
         profile: Profile,
         viewerId: UUID,
         follower: Boolean,
         visibilityCeiling: SpaceVisibilityCeiling?,
-    ): ResolvedChannelProfileSnapshot {
+    ): Map<String, Any?> {
         val owner = profile.userId == viewerId
         val ceilingAllowsNonOwner = ceilingAllowsNonOwner(visibilityCeiling)
-        val body =
-            buildResolvedPublicMap(
-                profile = profile,
-                owner = owner,
-                follower = follower,
-                ceilingAllowsNonOwner = ceilingAllowsNonOwner,
-            )
-        val etag = "\"$userId-$channelId-${profile.revision}-$revision\""
-        return ResolvedChannelProfileSnapshot(etag = etag, body = body)
+        return buildResolvedPublicMap(
+            profile = profile,
+            owner = owner,
+            follower = follower,
+            ceilingAllowsNonOwner = ceilingAllowsNonOwner,
+        )
     }
 
     private fun buildResolvedPublicMap(
@@ -235,12 +233,6 @@ internal data class ChannelProfileRecord(
 
 internal fun ceilingAllowsNonOwner(ceiling: SpaceVisibilityCeiling?): Boolean =
     ceiling == SpaceVisibilityCeiling.PUBLIC || ceiling == SpaceVisibilityCeiling.MEMBERS_ONLY
-
-internal fun channelProfileEtag(
-    userId: UUID,
-    channelId: UUID,
-    revision: Long,
-): String = "\"$userId-$channelId-$revision\""
 
 internal fun channelImagePath(
     userId: UUID,

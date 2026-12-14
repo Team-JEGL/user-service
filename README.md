@@ -70,9 +70,9 @@ DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/intern
   `application/merge-patch+json`), `PUT /api/v1/profiles/me/channels/{channelId}/image`
   (`user.profile:write`, 원본 바이트 최대 5 MiB JPEG/PNG/WebP).
 - 해석 프로필 및 아바타 조회(일반·AI 대상 공통):
-  `GET /api/v1/profiles/{userId}/channels/{channelId}`(`user.profile.public:read`, 기본 프로필·채널
-  리비전을 결합한 복합 `ETag`), `GET /api/v1/profiles/{userId}/channels/{channelId}/image`
-  (`user.profile:read`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+  `GET /api/v1/profiles/{userId}/channels/{channelId}`(`user.profile.public:read`, 가시 JSON 표현
+  기반 강 `ETag`로 비공개 변경·행 존재 노출 차단), `GET /api/v1/profiles/{userId}/channels/{channelId}/image`
+  (`user.profile:read`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `ETag` 미포함).
 - 내부 AI 채널 프로필 관리(`svc-ai-agent`, `scope: user.ai-profile:write`):
   `GET`/`PATCH /api/v1/internal/ai-profiles/{userId}/channels/{channelId}`,
   `PUT /api/v1/internal/ai-profiles/{userId}/channels/{channelId}/image`.
@@ -83,17 +83,19 @@ DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/intern
   `409 USER_NICKNAME_CHANGE_TOO_SOON`), `bio`는 `INHERIT`/`OVERRIDE`(최대 1000 코드포인트,
   NUL 금지)/`CLEAR`, `avatar`는 PATCH로 `INHERIT`/`CLEAR` 및 이미지 `PUT`으로 `OVERRIDE`를
   설정한다. `CLEAR`는 기본 프로필로 폴백하지 않고 `null`로 해석된다. 모든 응답은
-  `Cache-Control: no-store`와 `ETag`를 반환하고 쓰기는 선택적 `If-Match`(`412 PRECONDITION_FAILED`)와
-  트랜잭션 내 `user.profile.updated.v1` outbox 기록을 적용한다.
+  `Cache-Control: no-store`를 반환하며 JSON·이미지 업로드 응답은 전체 스냅샷 표현 기반 강 `ETag`를
+  반환한다. 쓰기는 선택적 `If-Match`(`412 PRECONDITION_FAILED`)와 트랜잭션 내
+  `user.profile.updated.v1` outbox 기록을 적용한다.
 - Fail-closed 접근 제어 및 설정 플래그(`SpaceAccessPort`):
   `community-service` 연동(P1-08 part B) 전까지 멤버십·공개 범위 상한(`visibilityCeiling`) 검증은
-  `SpaceAccessPort.decideSpaceAccess` 뒤에 배치되며, 기본값인
-  `user.channel-profile.space-access.provider=fail-closed`(미설정 시 기본 적용)는 모든 채널
-  읽기·쓰기를 `403 CHANNEL_ACCESS_DENIED`(`reasonCode: UNDETERMINED`)로 거부한다.
-  `user.channel-profile.space-access.provider=community-service`로 전환해도 구체 클라이언트 빈이
-  등록되지 않았으면 `UnwiredCommunitySpaceAccessPort`가 동일하게 fail-closed를 유지하며,
-  비소유자 해석 조회에서 `visibilityCeiling`이 `null` 또는 `PRIVATE`인 경우에도 fail-closed로
-  공개 범위 제한 필드를 생략하고 이미지 조회는 `404 PROFILE_IMAGE_NOT_FOUND`를 반환한다.
+  `SpaceAccessPort.decideSpaceAccess` 뒤에 배치되며, 프로바이더 선택은 빈 등록 순서와 무관하다.
+  기본값인 `user.channel-profile.space-access.provider=fail-closed`(미설정 시 기본 적용)는
+  `CommunitySpaceAccessClient` 빈이 등록되어 있더라도 항상 `FailClosedSpaceAccessPort`를 사용해
+  모든 채널 읽기·쓰기를 `403 CHANNEL_ACCESS_DENIED`(`reasonCode: UNDETERMINED`)로 거부한다.
+  `user.channel-profile.space-access.provider=community-service`로 전환해도 구체
+  `CommunitySpaceAccessClient` 빈이 아직 없으면 `UnwiredCommunitySpaceAccessPort`가 동일하게
+  fail-closed를 유지하며, 비소유자 해석 조회·이미지 조회에서 `visibilityCeiling`이 `null` 또는
+  `PRIVATE`인 경우에는 프로필 존재 여부 조회 전에 `403 CHANNEL_ACCESS_DENIED`로 fail-closed 차단한다.
 
 임시 닉네임은 데이터베이스에서 무작위로 생성한다. 초기 레벨 설정은 보상 서비스 정책과 일치시켜야 한다.
 

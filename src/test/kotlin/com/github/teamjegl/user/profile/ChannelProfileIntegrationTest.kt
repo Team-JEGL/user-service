@@ -20,19 +20,18 @@ import org.hamcrest.Matchers.containsString
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.doAnswer
-import org.mockito.Mockito.reset
-import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Import
+import org.springframework.context.annotation.Primary
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
-import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActionsDsl
 import org.springframework.test.web.servlet.get
@@ -45,6 +44,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import software.amazon.awssdk.core.exception.SdkClientException
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
+import java.net.URI
 import java.time.Instant
 import java.util.Base64
 import java.util.Date
@@ -71,6 +71,7 @@ import java.util.concurrent.ConcurrentHashMap
 )
 @Testcontainers
 @AutoConfigureMockMvc
+@Import(ChannelProfileTestPorts::class)
 class ChannelProfileIntegrationTest {
     @Autowired
     private lateinit var mvc: MockMvc
@@ -84,24 +85,18 @@ class ChannelProfileIntegrationTest {
     @Autowired
     private lateinit var json: JsonMapper
 
-    @MockitoBean
-    private lateinit var spaceAccessPort: SpaceAccessPort
+    @Autowired
+    private lateinit var spaceAccessPort: StubSpaceAccessPort
 
-    @MockitoBean
-    private lateinit var storage: ProfileImageStorage
+    @Autowired
+    private lateinit var storage: InMemoryProfileImageStorage
 
-    private val imageObjects = ConcurrentHashMap<ProfileImageId, StoredProfileImage>()
     private val pngBytes = Base64.getDecoder().decode(S3ProfileImageStorageTest.PNG)
 
     @BeforeEach
-    fun resetMocks() {
-        imageObjects.clear()
-        reset(spaceAccessPort, storage)
-        val failClosed = FailClosedSpaceAccessPort()
-        `when`(spaceAccessPort.decideSpaceAccess(any())).thenAnswer { invocation ->
-            failClosed.decideSpaceAccess(invocation.getArgument(0))
-        }
-        wireInMemoryStorage()
+    fun resetStubs() {
+        spaceAccessPort.resetFailClosed()
+        storage.reset()
     }
 
     @Test
@@ -118,7 +113,7 @@ class ChannelProfileIntegrationTest {
         getResolvedChannel(viewerToken, userId, channelId).expectAccessDenied()
         getChannelImage(viewerToken, userId, channelId).expectAccessDenied()
 
-        `when`(spaceAccessPort.decideSpaceAccess(any())).thenThrow(IllegalStateException("community timeout"))
+        spaceAccessPort.failWith(IllegalStateException("community timeout"))
         patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""").expectAccessDenied()
         assertThat(channelRowCount(userId, channelId)).isZero()
     }
@@ -234,7 +229,7 @@ class ChannelProfileIntegrationTest {
             status { isPreconditionFailed() }
             jsonPath("$.code") { value("PRECONDITION_FAILED") }
         }
-        assertThat(imageObjects).isEmpty()
+        assertThat(storage.objects).isEmpty()
     }
 
     @Test
@@ -353,7 +348,7 @@ class ChannelProfileIntegrationTest {
             status { isUnsupportedMediaType() }
             jsonPath("$.code") { value("PROFILE_IMAGE_UNSUPPORTED_FORMAT") }
         }
-        doAnswer { throw SdkClientException.create("s3 down") }.`when`(storage).upload(any(), any(), any())
+        storage.uploadFailure = SdkClientException.create("s3 down")
         putOwnChannelImage(ownerToken, channelId, pngBytes).andExpect {
             status { isServiceUnavailable() }
             jsonPath("$.code") { value("PROFILE_IMAGE_UNAVAILABLE") }
@@ -554,26 +549,7 @@ class ChannelProfileIntegrationTest {
     }
 
     private fun allowAccess(visibilityCeiling: SpaceVisibilityCeiling?) {
-        `when`(spaceAccessPort.decideSpaceAccess(any())).thenReturn(
-            SpaceAccessResult(
-                decision = SpaceAccessDecision.ALLOW,
-                reasonCode = SpaceAccessReasonCode.MEMBER_PERMITTED,
-                visibilityCeiling = visibilityCeiling,
-                membershipVersion = 1,
-                policyVersion = 1,
-            ),
-        )
-    }
-
-    private fun wireInMemoryStorage() {
-        doAnswer { invocation ->
-            val id = invocation.getArgument<ProfileImageId>(0)
-            val format = invocation.getArgument<ProfileImageFormat>(1)
-            val bytes = invocation.getArgument<ByteArray>(2)
-            imageObjects[id] = StoredProfileImage(bytes.copyOf(), format.contentType)
-            null
-        }.`when`(storage).upload(any(), any(), any())
-        `when`(storage.read(any())).thenAnswer { imageObjects[it.getArgument(0)] }
+        spaceAccessPort.allow(visibilityCeiling)
     }
 
     private fun uploadGlobalImage(
@@ -817,4 +793,73 @@ private fun signChannelTestToken(
         )
     signed.sign(RSASSASigner(ChannelProfileIntegrationTest.signingKey))
     return signed.serialize()
+}
+
+@TestConfiguration(proxyBeanMethods = false)
+internal class ChannelProfileTestPorts {
+    @Bean
+    @Primary
+    fun stubSpaceAccessPort(): StubSpaceAccessPort = StubSpaceAccessPort()
+
+    @Bean
+    @Primary
+    fun inMemoryProfileImageStorage(): InMemoryProfileImageStorage = InMemoryProfileImageStorage()
+}
+
+internal class StubSpaceAccessPort : SpaceAccessPort {
+    private val failClosed = FailClosedSpaceAccessPort()
+
+    @Volatile
+    private var delegate: (SpaceAccessRequest) -> SpaceAccessResult = failClosed::decideSpaceAccess
+
+    override fun decideSpaceAccess(request: SpaceAccessRequest): SpaceAccessResult = delegate(request)
+
+    fun resetFailClosed() {
+        delegate = failClosed::decideSpaceAccess
+    }
+
+    fun allow(visibilityCeiling: SpaceVisibilityCeiling?) {
+        delegate = {
+            SpaceAccessResult(
+                decision = SpaceAccessDecision.ALLOW,
+                reasonCode = SpaceAccessReasonCode.MEMBER_PERMITTED,
+                visibilityCeiling = visibilityCeiling,
+                membershipVersion = 1,
+                policyVersion = 1,
+            )
+        }
+    }
+
+    fun failWith(error: RuntimeException) {
+        delegate = { throw error }
+    }
+}
+
+internal class InMemoryProfileImageStorage : ProfileImageStorage {
+    val objects = ConcurrentHashMap<ProfileImageId, StoredProfileImage>()
+
+    @Volatile
+    var uploadFailure: RuntimeException? = null
+
+    fun reset() {
+        objects.clear()
+        uploadFailure = null
+    }
+
+    override fun upload(
+        id: ProfileImageId,
+        format: ProfileImageFormat,
+        bytes: ByteArray,
+    ) {
+        uploadFailure?.let { throw it }
+        objects[id] = StoredProfileImage(bytes.copyOf(), format.contentType)
+    }
+
+    override fun read(id: ProfileImageId): StoredProfileImage? = objects[id]
+
+    override fun delete(id: ProfileImageId) {
+        objects.remove(id)
+    }
+
+    override fun presignRead(id: ProfileImageId): URI = URI.create("https://storage.invalid/${id.userId}/${id.imageId}")
 }

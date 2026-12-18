@@ -67,11 +67,13 @@ class ProfileSearch(
             "$query:${match.rank}:${match.profile.userId}".toByteArray(),
         )
 
+    private fun invalidCursor(): Nothing = invalid("#/query/cursor", "PAGINATION_CURSOR_INVALID")
+
     private fun decode(
         cursor: String,
         query: String,
     ): Position {
-        if (cursor.length !in 1..MAX_CURSOR_LENGTH) invalid("#/query/cursor")
+        if (cursor.length !in 1..MAX_CURSOR_LENGTH) invalidCursor()
         val parts =
             try {
                 Base64
@@ -80,11 +82,11 @@ class ProfileSearch(
                     .decodeToString()
                     .split(':')
             } catch (_: IllegalArgumentException) {
-                invalid("#/query/cursor")
+                invalidCursor()
             }
-        if (parts.size != CURSOR_PARTS || parts[0] != query) invalid("#/query/cursor")
+        if (parts.size != CURSOR_PARTS || parts[0] != query) invalidCursor()
         if (parts[1] !in setOf("0", "1") || !uuid7.matches(parts[2])) {
-            invalid("#/query/cursor")
+            invalidCursor()
         }
         return Position(parts[1].toInt(), UUID.fromString(parts[2]))
     }

@@ -442,7 +442,26 @@ class ProfileIntegrationTest {
 
         nicknameSearch("short-query-viewer", "L").andExpect {
             status { isBadRequest() }
+            jsonPath("$.code") { value("VALIDATION_FAILED") }
             jsonPath("$.errors[0].pointer") { value("#/query/query") }
+        }
+    }
+
+    @Test
+    fun `search validates limit before cursor`() {
+        stubToken("limit-viewer", newProfileId().toString(), "user.profile.public:read")
+        for (limit in listOf("0", "101", "abc")) {
+            mvc
+                .get(PROFILE_COLLECTION) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer limit-viewer")
+                    param("query", "Page")
+                    param("limit", limit)
+                    param("cursor", "!")
+                }.andExpect {
+                    status { isBadRequest() }
+                    jsonPath("$.code") { value("VALIDATION_FAILED") }
+                    jsonPath("$.errors[0].pointer") { value("#/query/limit") }
+                }
         }
     }
 
@@ -546,14 +565,20 @@ class ProfileIntegrationTest {
                 .decode(cursor)
                 .decodeToString()
                 .split(':')
-        val invalidPosition =
-            Base64.getUrlEncoder().withoutPadding().encodeToString(
-                "${decoded[0]}:2:${decoded[2]}".encodeToByteArray(),
-            )
+
+        fun encode(value: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(value.encodeToByteArray())
+
+        val queryText = decoded[0]
         val invalidRequests =
             listOf(
-                "Page_테스트" to "$cursor!",
-                "Page_테스트" to invalidPosition,
+                queryText to "",
+                queryText to "A".repeat(512),
+                queryText to "A".repeat(513),
+                queryText to "$cursor!",
+                queryText to encode("$queryText:0"),
+                queryText to encode("$queryText:2:${decoded[2]}"),
+                queryText to encode("$queryText:0:invalid"),
+                queryText to encode("$queryText:0:00000000-0000-4000-8000-000000000000"),
                 "Page_다른검색" to cursor,
             )
         for ((query, invalidCursor) in invalidRequests) {
@@ -565,7 +590,7 @@ class ProfileIntegrationTest {
                     param("cursor", invalidCursor)
                 }.andExpect {
                     status { isBadRequest() }
-                    jsonPath("$.code") { value("VALIDATION_FAILED") }
+                    jsonPath("$.code") { value("PAGINATION_CURSOR_INVALID") }
                     jsonPath("$.errors[0].pointer") { value("#/query/cursor") }
                 }
         }

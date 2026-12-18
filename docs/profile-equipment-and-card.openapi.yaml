@@ -155,9 +155,12 @@ paths:
             default: 20
         - name: cursor
           in: query
+          description: Opaque nextCursor from a previous page for the same query.
           required: false
           schema:
             type: string
+            minLength: 1
+            maxLength: 512
       responses:
         "200":
           description: Search page of public profile cards
@@ -171,7 +174,16 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProfileSearchPage"
         "400":
-          $ref: "#/components/responses/ValidationFailed"
+          description: >-
+            Invalid query or limit returns VALIDATION_FAILED with errors[0].pointer
+            set to #/query/query or #/query/limit respectively. With valid query and limit,
+            any invalid cursor (length, Base64url encoding, structure, query mismatch,
+            rank or UUID) returns PAGINATION_CURSOR_INVALID with errors[0].pointer
+            set to #/query/cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":

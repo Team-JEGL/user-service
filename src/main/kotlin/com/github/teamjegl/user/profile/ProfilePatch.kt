@@ -30,7 +30,7 @@ internal object ProfilePatch {
         body: JsonNode,
     ): AppliedProfilePatch {
         if (!body.isObject || body.isEmpty || body.propertyNames().any { it !in fields }) invalid()
-        val nickname = body.get("nickname")?.let(::nickname)
+        val nickname = body.get("nickname")?.let { nickname(current.nickname, it) }
         val bio = body.get("bio")
         val preferences = body.get("preferences")?.let { preferences(current.preferences, it) }
         val representativeBadge = representativeBadge(body.get("representativeBadgeId"))
@@ -50,8 +50,16 @@ internal object ProfilePatch {
         return AppliedProfilePatch(updated, representativeBadge)
     }
 
-    private fun nickname(node: JsonNode): String =
-        node.asString("").takeIf { node.isString && nicknamePattern.matches(it) } ?: invalid("/nickname")
+    private fun nickname(
+        current: String,
+        node: JsonNode,
+    ): String {
+        if (!node.isString) invalid("/nickname")
+        val value = node.asString("")
+        // Retained legacy nicknames can predate the current format rules.
+        if (value != current && !nicknamePattern.matches(value)) invalid("/nickname")
+        return value
+    }
 
     private fun representativeBadge(node: JsonNode?): RepresentativeBadgePatch =
         when {

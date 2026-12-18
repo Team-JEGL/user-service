@@ -131,9 +131,12 @@ internal object PrivacyPatch {
 
 internal val nicknamePattern = Regex("[가-힣A-Za-z0-9_]{2,20}")
 
-internal fun invalid(pointer: String? = null): Nothing =
+internal fun invalid(
+    pointer: String? = null,
+    code: String = "VALIDATION_FAILED",
+): Nothing =
     throw ProfileProblem(
         HttpStatus.BAD_REQUEST,
-        "VALIDATION_FAILED",
+        code,
         pointer?.let { mapOf("errors" to listOf(mapOf("pointer" to it, "code" to "INVALID_VALUE"))) }.orEmpty(),
     )

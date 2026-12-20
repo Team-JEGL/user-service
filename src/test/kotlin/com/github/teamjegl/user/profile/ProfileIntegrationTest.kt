@@ -572,6 +572,35 @@ class ProfileIntegrationTest {
     }
 
     @Test
+    fun `resending a retained legacy nickname updates only the bio`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000e302")
+        profiles.create(UUID.randomUUID(), id)
+        val nickname = "user_$id"
+        jdbc
+            .sql("update profile set nickname = :nickname, revision = 1 where user_id = :id")
+            .param("nickname", nickname)
+            .param("id", id)
+            .update()
+        stubToken("legacy-editor", id.toString(), "user.profile:write")
+        val other = "user_${UUID.randomUUID()}"
+        val invalidInputs = listOf(null, 123, true, other, "$nickname ", nickname.uppercase())
+        for (input in invalidInputs) {
+            val body = json.writeValueAsString(mapOf("nickname" to input, "bio" to "rejected"))
+            patch("legacy-editor", "*", body).andExpect {
+                status { isBadRequest() }
+                jsonPath("$.errors[0].pointer") { value("/nickname") }
+            }
+        }
+        assertThat(profiles.get(id).bio).isNull()
+        patch("legacy-editor", "*", """{"nickname":"$nickname","bio":"updated"}""").andExpect {
+            status { isOk() }
+            jsonPath("$.bio") { value("updated") }
+            jsonPath("$.nickname") { value(nickname) }
+        }
+        assertThat(profiles.get(id).nicknameChangedAt).isNull()
+    }
+
+    @Test
     fun `nickname changes validate characters and allow a change after the cooldown`() {
         val account = "01a22161-fe80-7000-8000-00000000e301"
         val id = UUID.fromString(account)
@@ -589,6 +618,8 @@ class ProfileIntegrationTest {
             status { isOk() }
             header { string(HttpHeaders.ETAG, first.etag()) }
         }
+        patch("nickname-editor", "*", """{"nickname":"가1","bio":"updated"}""").andExpect { status { isOk() } }
+        assertThat(profiles.get(id).nicknameChangedAt).isEqualTo(first.nicknameChangedAt)
         jdbc
             .sql(
                 """

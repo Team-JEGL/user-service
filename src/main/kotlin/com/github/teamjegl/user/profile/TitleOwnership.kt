@@ -1,6 +1,10 @@
 package com.github.teamjegl.user.profile
 
 import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.kafka.annotation.KafkaListener
+import org.springframework.kafka.support.KafkaHeaders
+import org.springframework.messaging.handler.annotation.Header
+import org.springframework.messaging.handler.annotation.Payload
 import org.springframework.stereotype.Component
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -13,7 +17,10 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.UUID
 
+internal const val TITLE_AWARD_TOPIC = "title.award.events"
+internal const val TITLE_AWARD_LISTENER_ID = "user-service-title"
 private const val TITLE_AWARD_GRANTED = "title.award.granted.v1"
+private const val TITLE_AWARD_KIND = "TITLE"
 private const val TITLE_SERVICE_SOURCE = "/reward-service"
 private const val TITLE_AWARD_SCHEMA = "urn:team-jegl:contracts:reward-service:event:$TITLE_AWARD_GRANTED"
 
@@ -45,15 +52,31 @@ data class OwnedTitleAward(
 )
 
 /**
- * Validates and applies Draft `title.award.granted.v1` events into the local ownership Read Model.
- * Intentionally not bound to a live `@KafkaListener` while the shared CloudEvents envelope and
- * `title.award.events` topic registration remain disabled.
+ * Validates and applies `title.award.granted.v1` events (common-contracts 1.5.0) into the local
+ * ownership Read Model. The Kafka listener stays stopped unless `user.title-award.consumer.enabled`
+ * is true, because the topic, consumer group and DLT are provisioned separately by infrastructure.
+ * Invalid envelopes and null-value records are not retried and go to the title DLT.
  */
 @Component
 class TitleAwardEventHandler(
     private val json: JsonMapper,
     private val ownership: TitleOwnership,
 ) {
+    @KafkaListener(
+        id = TITLE_AWARD_LISTENER_ID,
+        topics = [TITLE_AWARD_TOPIC],
+        groupId = "\${user.title-award.consumer.group:user-service-title}",
+        autoStartup = "\${user.title-award.consumer.enabled:false}",
+    )
+    fun receive(
+        @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) key: String?,
+        @Payload(required = false) body: String?,
+    ) {
+        // The 1.5.0 contract defines no revocation message, so a null-value record is not a revocation.
+        if (body == null) invalidTitleEvent("Null title award record")
+        handle(key, body)
+    }
+
     fun handle(
         key: String?,
         body: String,
@@ -157,15 +180,19 @@ class TitleOwnership(
                 .update()
         if (inboxInserted == 0) return false
 
+        lockAward(grant.awardId)
+        // A revocation recorded before this grant arrived keeps the award in its terminal status.
+        val tombstone = findTombstone(grant.awardId)
         val inserted =
             jdbc
                 .sql(
                     """
                     insert into profile_title_ownership(
-                        award_id, title_id, user_id, event_version, status, granted_at
+                        award_id, title_id, user_id, event_version, status, granted_at, status_updated_at
                     )
                     values (
-                        :awardId, :titleId, :userId, :version, 'ACTIVE', :grantedAt
+                        :awardId, :titleId, :userId, :version, :status, :grantedAt,
+                        coalesce(cast(:statusUpdatedAt as timestamptz), clock_timestamp())
                     )
                     on conflict (award_id) do nothing
                     """.trimIndent(),
@@ -173,9 +200,11 @@ class TitleOwnership(
                 .param("titleId", grant.titleId)
                 .param("userId", grant.userId)
                 .param("version", grant.version)
+                .param("status", (tombstone?.status ?: TitleOwnershipStatus.ACTIVE).name)
                 .param("grantedAt", OffsetDateTime.ofInstant(grant.grantedAt, ZoneOffset.UTC))
+                .param("statusUpdatedAt", tombstone?.occurredAt)
                 .update()
-        if (inserted == 1) {
+        if (inserted == 1 && tombstone == null) {
             jdbc
                 .sql("update profile set revision = revision + 1 where user_id = :userId")
                 .param("userId", grant.userId)
@@ -210,7 +239,9 @@ class TitleOwnership(
 
     /**
      * Internal U-04 deactivation hook for revoked/expired/inactive title awards.
-     * Automatically unequips the title if currently equipped in any scope.
+     * Automatically unequips the title if currently equipped in any scope (D-V41-36).
+     * If the grant has not arrived yet, records a tombstone so the late grant is stored in [status]
+     * instead of ACTIVE; returns false in that case because nothing was active to deactivate.
      */
     @Transactional
     fun deactivateAward(
@@ -218,6 +249,7 @@ class TitleOwnership(
         status: TitleOwnershipStatus,
     ): Boolean {
         require(status != TitleOwnershipStatus.ACTIVE) { "Deactivation status must not be ACTIVE" }
+        lockAward(awardId)
         val userId =
             jdbc
                 .sql("select user_id from profile_title_ownership where award_id = :awardId")
@@ -225,7 +257,10 @@ class TitleOwnership(
                 .query(UUID::class.java)
                 .optional()
                 .orElse(null)
-        if (userId == null) return false
+        if (userId == null) {
+            recordTombstone(awardId, status)
+            return false
+        }
 
         // Serialize with profile/equipment mutations using the same lock order (profile first).
         jdbc
@@ -272,6 +307,57 @@ class TitleOwnership(
         }
         return deactivated > 0
     }
+
+    /**
+     * Serializes grant and deactivation of the same award so a concurrent revocation cannot miss the
+     * grant row (and vice versa). Taken before the profile row lock, matching the order in both paths.
+     */
+    private fun lockAward(awardId: UUID) {
+        jdbc
+            .sql("select 1 from (select pg_advisory_xact_lock(hashtextextended(:key, 0))) as award_lock")
+            .param("key", "title-award:$awardId")
+            .query(Int::class.java)
+            .single()
+    }
+
+    private fun recordTombstone(
+        awardId: UUID,
+        status: TitleOwnershipStatus,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile_award_tombstone(award_kind, award_id, status)
+                values (:kind, :awardId, :status)
+                on conflict (award_kind, award_id) do nothing
+                """.trimIndent(),
+            ).param("kind", TITLE_AWARD_KIND)
+            .param("awardId", awardId)
+            .param("status", status.name)
+            .update()
+    }
+
+    private fun findTombstone(awardId: UUID): AwardTombstone? =
+        jdbc
+            .sql(
+                """
+                select status, occurred_at from profile_award_tombstone
+                where award_kind = :kind and award_id = :awardId
+                """.trimIndent(),
+            ).param("kind", TITLE_AWARD_KIND)
+            .param("awardId", awardId)
+            .query { rs, _ ->
+                AwardTombstone(
+                    status = TitleOwnershipStatus.valueOf(rs.getString("status")),
+                    occurredAt = rs.getObject("occurred_at", OffsetDateTime::class.java),
+                )
+            }.optional()
+            .orElse(null)
+
+    private data class AwardTombstone(
+        val status: TitleOwnershipStatus,
+        val occurredAt: OffsetDateTime,
+    )
 
     private fun notifyUnequip(userId: UUID) {
         val updatedAt =

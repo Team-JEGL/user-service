@@ -81,13 +81,15 @@ class TitleEquipmentIntegrationTest {
     private lateinit var decoder: JwtDecoder
 
     @Test
-    fun `title Kafka listener is not enabled while envelope and topic registration are deferred`() {
-        val subscribedTopics =
-            listenerRegistry.listenerContainers.flatMap { container ->
+    fun `title Kafka listener stays stopped by default until infrastructure registers the topic`() {
+        val runningTopics =
+            listenerRegistry.listenerContainers.filter { it.isRunning }.flatMap { container ->
                 val topics = container.containerProperties.topics
                 topics?.toList().orEmpty()
             }
-        assertThat(subscribedTopics).doesNotContain("title.award.events")
+        assertThat(runningTopics).doesNotContain("title.award.events")
+        assertThat(requireNotNull(listenerRegistry.getListenerContainer(TITLE_AWARD_LISTENER_ID)).isRunning)
+            .isFalse()
     }
 
     @Test

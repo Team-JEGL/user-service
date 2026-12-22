@@ -31,6 +31,12 @@ storage:
     formats: JPEG,PNG,WEBP
     presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}
 user:
+  # title.award.events consumer (D-V41-45). Off until infrastructure provisions the topic, group and DLT.
+  title-award:
+    consumer:
+      enabled: ${USER_TITLE_AWARD_CONSUMER_ENABLED:false}
+      group: ${USER_TITLE_AWARD_CONSUMER_GROUP:user-service-title}
+      dead-letter-topic: ${USER_TITLE_AWARD_DEAD_LETTER_TOPIC:title.award.events.user-service.dlt}
   channel-profile:
     space-access:
       provider: ${USER_CHANNEL_SPACE_ACCESS_PROVIDER:fail-closed}

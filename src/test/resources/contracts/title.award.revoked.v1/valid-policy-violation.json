@@ -1,0 +1,20 @@
+{
+  "specversion": "1.0",
+  "id": "01940ba5-6000-7000-8000-000000000001",
+  "source": "/reward-service",
+  "type": "title.award.revoked.v1",
+  "subject": "title-award/01940ba5-5000-7000-8000-000000000002",
+  "time": "2026-12-20T00:00:00Z",
+  "datacontenttype": "application/json",
+  "dataschema": "urn:team-jegl:contracts:reward-service:event:title.award.revoked.v1",
+  "partitionkey": "01940ba5-5000-7000-8000-000000000002",
+  "data": {
+    "awardId": "01940ba5-5000-7000-8000-000000000002",
+    "titleId": "01940ba5-5000-7000-8000-000000000003",
+    "userId": "01940ba5-5000-7000-8000-000000000004",
+    "version": 2,
+    "revocationId": "01940ba5-6000-7000-8000-000000000005",
+    "reasonCode": "POLICY_VIOLATION",
+    "revokedAt": "2026-12-20T00:00:00Z"
+  }
+}

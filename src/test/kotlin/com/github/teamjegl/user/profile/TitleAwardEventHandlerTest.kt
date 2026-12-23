@@ -9,6 +9,7 @@ import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import tools.jackson.databind.json.JsonMapper
 import java.time.Instant
+import java.util.UUID
 
 class TitleAwardEventHandlerTest {
     private val json = JsonMapper.builder().build()
@@ -76,6 +77,70 @@ class TitleAwardEventHandlerTest {
     }
 
     @Test
+    fun `contract revocation fixtures map reason codes and unknown codes to revocation`() {
+        val expected =
+            mapOf(
+                "valid-operator-revoked" to TitleOwnershipStatus.REVOKED,
+                "valid-policy-violation" to TitleOwnershipStatus.REVOKED,
+                "valid-definition-deactivated-with-causation" to TitleOwnershipStatus.INACTIVE,
+                "invalid-unlisted-reason-code" to TitleOwnershipStatus.REVOKED,
+            )
+        for ((name, status) in expected) {
+            val ownership = mock(TitleOwnership::class.java)
+            val handler = TitleAwardEventHandler(json, ownership)
+            val revocation =
+                TitleAwardRevocation(
+                    eventId = UUID.fromString("01940ba5-6000-7000-8000-000000000001"),
+                    awardId = UUID.fromString(FIXTURE_AWARD),
+                    titleId = UUID.fromString("01940ba5-5000-7000-8000-000000000003"),
+                    userId = UUID.fromString("01940ba5-5000-7000-8000-000000000004"),
+                    version = 2L,
+                    status = status,
+                    revokedAt = Instant.parse("2026-12-20T00:00:00Z"),
+                )
+            `when`(ownership.recordRevocation(revocation)).thenReturn(true)
+            assertThat(handler.handle(FIXTURE_AWARD, revocationFixture(name))).describedAs(name).isTrue()
+            verify(ownership).recordRevocation(revocation)
+        }
+    }
+
+    @Test
+    fun `rejects contract-invalid revocation fixtures and mismatched keys`() {
+        val ownership = mock(TitleOwnership::class.java)
+        val handler = TitleAwardEventHandler(json, ownership)
+        val invalid =
+            listOf(
+                "invalid-version-1",
+                "invalid-revoked-at-not-utc",
+                "invalid-title-service-source",
+                "invalid-missing-award-id",
+                "invalid-granted-type",
+            )
+        for (name in invalid) {
+            assertThatThrownBy { handler.handle(FIXTURE_AWARD, revocationFixture(name)) }
+                .describedAs(name)
+                .isInstanceOf(InvalidTitleAwardEvent::class.java)
+        }
+        val valid = revocationFixture("valid-operator-revoked")
+        val malformed =
+            listOf(
+                valid.replace("\"reasonCode\": \"OPERATOR_REVOKED\"", "\"reasonCode\": 7"),
+                valid.replace("\"reasonCode\": \"OPERATOR_REVOKED\"", "\"reasonCode\": \" \""),
+                valid.replace(
+                    "event:title.award.revoked.v1",
+                    "event:title.award.granted.v1",
+                ),
+            )
+        for (payload in malformed) {
+            assertThatThrownBy { handler.handle(FIXTURE_AWARD, payload) }
+                .isInstanceOf(InvalidTitleAwardEvent::class.java)
+        }
+        assertThatThrownBy { handler.handle(newProfileId().toString(), valid) }
+            .isInstanceOf(InvalidTitleAwardEvent::class.java)
+        verifyNoInteractions(ownership)
+    }
+
+    @Test
     fun `appearance role separation and visibility rules isolate badge theme from title style`() {
         val badgeAward = newProfileId()
         val badgeId = newProfileId()
@@ -120,6 +185,9 @@ class TitleAwardEventHandlerTest {
         assertThat(Visibility.PRIVATE.visibleTo(owner = true, follower = false)).isTrue()
     }
 
+    private fun revocationFixture(name: String): String =
+        requireNotNull(javaClass.getResource("/contracts/title.award.revoked.v1/$name.json")) { name }.readText()
+
     private fun validTitleGrant(
         eventId: String,
         awardId: String,
@@ -146,4 +214,8 @@ class TitleAwardEventHandlerTest {
           }
         }
         """.trimIndent()
+
+    private companion object {
+        const val FIXTURE_AWARD = "01940ba5-5000-7000-8000-000000000002"
+    }
 }

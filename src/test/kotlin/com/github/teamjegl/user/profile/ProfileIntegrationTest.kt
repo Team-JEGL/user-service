@@ -440,10 +440,37 @@ class ProfileIntegrationTest {
     fun `search rejects a one-character prefix`() {
         stubToken("short-query-viewer", newProfileId().toString(), "user.profile.public:read")
 
-        nicknameSearch("short-query-viewer", "L").andExpect {
-            status { isBadRequest() }
-            jsonPath("$.code") { value("VALIDATION_FAILED") }
-            jsonPath("$.errors[0].pointer") { value("#/query/query") }
+        // Empty, one-character and over-maximum prefixes never reach the range query (#12).
+        for (query in listOf("", "L", "가".repeat(21))) {
+            nicknameSearch("short-query-viewer", query).andExpect {
+                status { isBadRequest() }
+                jsonPath("$.code") { value("VALIDATION_FAILED") }
+                jsonPath("$.errors[0].pointer") { value("#/query/query") }
+            }
+        }
+    }
+
+    @Test
+    fun `search matches maximum-length Korean nicknames by prefix and exactly`() {
+        val prefix = "01a22161-fe80-7000-8000-00000000e51"
+        val nickname = "검".repeat(19) + "힣"
+        val ids = (0..1).map { UUID.fromString("$prefix$it") }
+        ids.forEachIndexed { index, id ->
+            profiles.create(UUID.randomUUID(), id)
+            val value = if (index == 0) nickname else nickname.dropLast(1) + "가"
+            profiles.patch(id, null, json.readTree("""{"nickname":"$value"}"""))
+        }
+        stubToken("max-length-viewer", "${prefix}9", "user.profile.public:read")
+        nicknameSearch("max-length-viewer", nickname).andExpect {
+            status { isOk() }
+            jsonPath("$.items.length()") { value(1) }
+            jsonPath("$.items[0].userId") { value(ids[0].toString()) }
+        }
+        nicknameSearch("max-length-viewer", nickname.dropLast(1)).andExpect {
+            status { isOk() }
+            jsonPath("$.items.length()") { value(2) }
+            jsonPath("$.items[0].userId") { value(ids[0].toString()) }
+            jsonPath("$.items[1].userId") { value(ids[1].toString()) }
         }
     }
 

@@ -121,6 +121,12 @@ IP는 서블릿이 제공하는 원격 주소를 사용한다. 프록시 뒤에�
 경우 신뢰할 수 있는 프록시만 그 주소를 설정하도록 컨테이너를 구성해야 한다.
 그 구성이 없으면 같은 프록시를 사용하는 요청은 IP 한도를 공유한다.
 
+접두 조건은 `nickname ~>=~ :query and nickname ~<~ :upper`(`:upper`는 검색어의 마지막 코드포인트를
+1 올린 값) 범위로 표현한다. JDBC 준비 문장이 generic plan으로 바뀌어도 `varchar_pattern_ops`
+부분 인덱스의 Index Cond로 쓰인다. 바이트 순서 범위이므로 대소문자를 구분하고 콜레이션에 의존하지 않으며,
+기존 `like` 조건은 필터로 남아 결과가 넓어지지 않는다. UTF-8 DB를 전제로 한다.
+계획 비교는 [docs/sql](docs/sql/README.md)를 사용한다.
+
 ## 프로필 이벤트와 성장 조회 모델
 
 프로필 생성, 실제 PATCH 변경, 이미지 교체는 프로필 쓰기와 같은 트랜잭션에
@@ -180,6 +186,9 @@ Java 25와 Docker가 준비된 환경에서 `./gradlew build`를 실행한다. W
 `gradlew.bat build`를 사용한다. Testcontainers가 태그와 digest로 고정된 SeaweedFS를 시작하고
 임시 버킷과 임의의 테스트 자격 증명을 구성한다. CI는 동일 테스트와 Kover 80%, ktlint, detekt,
 Gradle Wrapper 검증 및 Gitleaks 이력 검사를 실행한다.
+
+큰 테이블 마이그레이션은 [마이그레이션 규칙](docs/migrations.md)을 따른다. 제약은 `NOT VALID` 후 별도
+`VALIDATE`, 인덱스는 트랜잭션 밖 `CONCURRENTLY`로 만든다.
 
 개발용 SeaweedFS를 별도로 띄울 때는 통합 테스트에 명시한 이미지와 `weed server -s3 -s3.config=<file>`을
 사용하고 S3 포트 `8333`을 로컬에 노출한다. 설정 파일은 작업 트리 밖에서 관리한다.

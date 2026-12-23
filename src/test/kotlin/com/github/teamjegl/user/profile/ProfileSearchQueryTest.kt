@@ -58,7 +58,8 @@ class ProfileSearchQueryTest {
                 MAX_ASCII.dropLast(1),
             )
         nicknames.forEachIndexed { index, nickname -> insert(nickname, index, Visibility.PUBLIC, true) }
-        // Visibility and searchable must keep their meaning: only PUBLIC or the viewer's own row is returned.
+        // Visibility and searchable must keep their meaning: PUBLIC, FOLLOWERS candidates (filtered later by
+        // ProfileSearch) or the viewer's own row are returned.
         insert("Page_테스트", 90, Visibility.PRIVATE, true)
         insert("Page_테스트", 91, Visibility.FOLLOWERS, true)
         insert("Page_비공개", 92, Visibility.PUBLIC, false)
@@ -194,7 +195,7 @@ class ProfileSearchQueryTest {
             .param("visibility", visibility.name)
             .param("searchable", searchable)
             .update()
-        rows += Row(userId, nickname, searchable && (visibility == Visibility.PUBLIC || userId == viewer))
+        rows += Row(userId, nickname, searchable && (visibility != Visibility.PRIVATE || userId == viewer))
     }
 
     private fun positional(sql: String) =
@@ -212,13 +213,13 @@ class ProfileSearchQueryTest {
         private val MAX_KOREAN = "가".repeat(19) + "힣"
         private val MAX_ASCII = "Z".repeat(19) + "_"
 
-        /** Form used before #12, kept to prove the range form did not change results. */
+        /** Form used before #12, kept to prove the range form did not change results (visibility as of #8). */
         private val LEGACY_SQL =
             """
             select * from (
                 select profile.*, case when nickname = :query then 0 else 1 end as match_rank
                 from profile
-                where searchable and (nickname_visibility = 'PUBLIC' or user_id = :viewer)
+                where searchable and (nickname_visibility in ('PUBLIC', 'FOLLOWERS') or user_id = :viewer)
                     and nickname like :prefix escape '!'
             ) matches
             where (match_rank, user_id) > (:rank, :id)

@@ -27,6 +27,7 @@ import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoBean
+import org.springframework.test.web.servlet.MockHttpServletRequestDsl
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.patch
@@ -417,6 +418,93 @@ class ProfileIntegrationTest {
             status { isNotFound() }
             jsonPath("$.code") { value("PROFILE_IMAGE_NOT_FOUND") }
         }
+    }
+
+    @Test
+    fun `FOLLOWERS fields reach the owner and followers only and fail closed when social fails`() {
+        val owner = UUID.fromString("01a22161-fe80-7000-8000-00000000e401")
+        val follower = UUID.fromString("01a22161-fe80-7000-8000-00000000e402")
+        val stranger = UUID.fromString("01a22161-fe80-7000-8000-00000000e403")
+        val blocked = UUID.fromString("01a22161-fe80-7000-8000-00000000e404")
+        social.reset()
+        profiles.create(UUID.randomUUID(), owner)
+        profiles.patch(owner, null, json.readTree("""{"nickname":"Fw_테스트","bio":"followers only"}"""))
+        val fields = """{"nickname":"FOLLOWERS","bio":"FOLLOWERS","level":"PRIVATE"}"""
+        profiles.patchPrivacy(owner, null, json.readTree("""{"fields":$fields,"searchable":true}"""))
+        social.follow(follower, owner)
+        social.block(blocked, owner)
+        mapOf("fw-owner" to owner, "fw-follower" to follower, "fw-stranger" to stranger, "fw-blocked" to blocked)
+            .forEach { (token, subject) -> stubToken(token, subject.toString(), "user.profile.public:read") }
+        val path = "$PROFILE_COLLECTION/$owner"
+
+        for (token in listOf("fw-owner", "fw-follower")) verifyFollowersVisible(path, token)
+        mvc.get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer fw-follower") }.andExpect {
+            jsonPath("$.level") { doesNotHaveJsonPath() }
+        }
+        // The owner never needs social; non-owners are looked up as svc-user.
+        assertThat(social.lookups.map { it.viewerId }.toSet()).containsExactly(follower.toString())
+        assertThat(social.lookups.map { it.authorization }).allMatch { it!!.startsWith("Bearer token-") }
+
+        // A stranger and a blocked user get the same answer: no FOLLOWERS field, no search hit, no block signal.
+        val hidden = listOf("fw-stranger", "fw-blocked").map { verifyFollowersHidden(path, it) }
+        assertThat(hidden[0]).isEqualTo(hidden[1])
+
+        for (mode in listOf(SocialStub.Mode.ERROR_503, SocialStub.Mode.FORBIDDEN, SocialStub.Mode.SLOW)) {
+            social.mode = mode
+            verifyFollowersHidden(path, "fw-follower")
+            mvc.get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer fw-owner") }.andExpect {
+                jsonPath("$.bio") { value("followers only") }
+            }
+        }
+        social.mode = SocialStub.Mode.OK
+        verifyFollowersVisible(path, "fw-follower")
+    }
+
+    private fun verifyFollowersVisible(
+        path: String,
+        token: String,
+    ) {
+        mvc.get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }.andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value("Fw_테스트") }
+            jsonPath("$.bio") { value("followers only") }
+        }
+        mvc.get(PROFILE_COLLECTION) { searchAs(token, "Fw_") }.andExpect {
+            status { isOk() }
+            jsonPath("$.items.length()") { value(1) }
+            jsonPath("$.items[0].nickname") { value("Fw_테스트") }
+        }
+    }
+
+    /** Returns the direct-lookup body so callers can compare responses across viewers. */
+    private fun verifyFollowersHidden(
+        path: String,
+        token: String,
+    ): String {
+        val body =
+            mvc
+                .get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer $token") }
+                .andExpect {
+                    status { isOk() }
+                    jsonPath("$.userId") { value(path.substringAfterLast('/')) }
+                    jsonPath("$.nickname") { doesNotHaveJsonPath() }
+                    jsonPath("$.bio") { doesNotHaveJsonPath() }
+                }.andReturn()
+                .response.contentAsString
+        mvc.get(PROFILE_COLLECTION) { searchAs(token, "Fw_") }.andExpect {
+            status { isOk() }
+            jsonPath("$.items") { isEmpty() }
+            jsonPath("$.hasNext") { value(false) }
+        }
+        return body
+    }
+
+    private fun MockHttpServletRequestDsl.searchAs(
+        token: String,
+        query: String,
+    ) {
+        header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+        param("query", query)
     }
 
     private fun verifyDirectProfilePrivacy(profilePath: String) {
@@ -968,9 +1056,14 @@ class ProfileIntegrationTest {
         @JvmStatic
         val seaweed = S3ProfileImageStorageTest.newSeaweed()
 
+        val social = SocialStub()
+
         @DynamicPropertySource
         @JvmStatic
         fun database(properties: DynamicPropertyRegistry) {
+            properties.add("user.social.relation.base-url") { social.baseUrl }
+            properties.add("user.social.relation.token-url") { social.tokenUrl }
+            properties.add("user.social.relation.client-key") { social.key.toJSONString() }
             S3ProfileImageStorageTest.registerStorage(seaweed, properties)
             properties.add("spring.kafka.bootstrap-servers", broker::getBootstrapServers)
             properties.add("spring.datasource.url", postgres::getJdbcUrl)

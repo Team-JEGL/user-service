@@ -7,22 +7,31 @@ import java.time.Instant
 import java.util.UUID
 
 /**
- * Seam for cross-service follower relationship checks (Issue #8).
- * Fails closed until P2-03 connects the social-service relationship lookup/projection.
+ * Follower check for `FOLLOWERS` fields (Issue #8, D-V41-91).
+ *
+ * [confirmedFollowees] returns the subset of [ownerIds] that [viewerId] currently follows with an ACTIVE follow and
+ * no block in either direction. It returns null when the relationship could not be confirmed (social-service
+ * outage, timeout, rejected credentials, malformed response); callers then treat every owner as a non-follower
+ * (fail-closed). Implementations never throw and never reveal which side of a block exists.
  */
 fun interface ProfileViewerRelationPort {
+    fun confirmedFollowees(
+        viewerId: UUID,
+        ownerIds: Collection<UUID>,
+    ): Set<UUID>?
+
     fun isFollower(
         ownerId: UUID,
         viewerId: UUID,
-    ): Boolean
+    ): Boolean = ownerId != viewerId && confirmedFollowees(viewerId, listOf(ownerId))?.contains(ownerId) == true
 }
 
-@Component
-class DefaultProfileViewerRelationPort : ProfileViewerRelationPort {
-    override fun isFollower(
-        ownerId: UUID,
+/** Used when social-service is not configured: no follower is ever confirmed. */
+class FailClosedProfileViewerRelationPort : ProfileViewerRelationPort {
+    override fun confirmedFollowees(
         viewerId: UUID,
-    ): Boolean = false
+        ownerIds: Collection<UUID>,
+    ): Set<UUID>? = null
 }
 
 enum class Visibility {
@@ -48,7 +57,17 @@ data class ProfileVisibility(
     val bio: Visibility = Visibility.PUBLIC,
     val level: Visibility = Visibility.PUBLIC,
     val representativeBadge: Visibility = Visibility.PUBLIC,
-)
+) {
+    /** True when some field depends on the follower relationship, so a social lookup can change the result. */
+    val dependsOnFollowers: Boolean
+        get() = listOf(nickname, image, bio, level, representativeBadge).any { it == Visibility.FOLLOWERS }
+}
+
+/** Follower check that skips social-service when the answer cannot change what [viewer] sees. */
+internal fun ProfileViewerRelationPort.followsForView(
+    profile: Profile,
+    viewer: UUID,
+): Boolean = profile.userId != viewer && profile.visibility.dependsOnFollowers && isFollower(profile.userId, viewer)
 
 data class ProfilePrivacy(
     val fields: ProfileVisibility,

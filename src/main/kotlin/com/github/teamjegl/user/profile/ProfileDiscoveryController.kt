@@ -37,7 +37,7 @@ class ProfileDiscoveryController(
         val ownerId = UUID.fromString(userId)
         val viewerId = UUID.fromString(jwt.subject)
         val profile = profiles.get(ownerId)
-        val follower = ownerId != viewerId && viewerRelation.isFollower(ownerId, viewerId)
+        val follower = viewerRelation.followsForView(profile, viewerId)
         return ResponseEntity
             .ok()
             .cacheControl(CacheControl.noStore())

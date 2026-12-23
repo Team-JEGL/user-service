@@ -141,6 +141,18 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
 동기화되지만 레벨 상승 이벤트가 도착하기 전에는 기존 프로필 레벨 또는 설정된
 초기 레벨이 표시된다.
 
+## 칭호 지급·회수 이벤트 consumer 배포와 롤백
+
+`title.award.events` consumer(그룹 `user-service-title`)는 `title.award.granted.v1`과
+`title.award.revoked.v1`을 처리하며, 기본값은 꺼져 있다(`USER_TITLE_AWARD_CONSUMER_ENABLED=false`).
+회수를 처리하지 못하는 이전 버전은 `title.award.revoked.v1`을 inbox에 기록하지 않고 ack하므로,
+그 인스턴스가 받은 회수 이벤트는 유실된다.
+
+- 배포: V12 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만 consumer를 켠다.
+  교체 중에는 이전 버전과 새 버전이 섞이므로 consumer를 켜지 않는다.
+- 롤백: consumer를 먼저 끄고(모든 인스턴스에서 리스너 정지를 확인), 그다음 이전 버전으로 되돌린다.
+  V12 컬럼은 null을 허용하는 추가 컬럼이라 이전 버전과 함께 남겨 두어도 된다.
+
 ## 저장소 포트
 
 `ProfileImageStorage`는 업로드, 조회, 삭제, 서명된 GET URL 발급을 제공한다. 키는

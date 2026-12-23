@@ -29,6 +29,7 @@ import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.postgresql.PostgreSQLContainer
 import java.time.Duration
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -251,6 +252,161 @@ class TitleAwardKafkaIntegrationTest {
         assertThat(ownershipRows(wrongKeyAward)).isZero()
     }
 
+    @Test
+    fun `revocation event after the grant ends ownership with version 2 and is applied once`() {
+        val userId = newProfileId()
+        profiles.create(newProfileId(), userId)
+        val awardId = newProfileId()
+        val titleId = newProfileId()
+        send(awardId, titleAwardEvent(newProfileId(), awardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(awardId)).isEqualTo("ACTIVE") }
+
+        // An unknown reason code is still a revocation.
+        val revocationEventId = newProfileId()
+        val revocation = revokedEvent(revocationEventId, awardId, titleId, userId, reasonCode = "FUTURE_REASON")
+        send(awardId, revocation)
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(awardId)).isEqualTo("REVOKED") }
+        assertThat(version(awardId)).isEqualTo(2L)
+        assertThat(statusUpdatedAt(awardId)).isEqualTo(REVOKED_AT)
+        assertThat(titleOwnership.countActive(userId)).isZero()
+        val etag = profiles.get(userId).etag()
+
+        // Same event id again, a re-publication with a new event id, and a late grant replay change nothing.
+        val replayEventId = newProfileId()
+        val lateGrantEventId = newProfileId()
+        send(awardId, revocation)
+        send(awardId, revokedEvent(replayEventId, awardId, titleId, userId, reasonCode = "DEFINITION_DEACTIVATED"))
+        send(awardId, titleAwardEvent(lateGrantEventId, awardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted {
+            assertThat(inboxed(replayEventId)).isTrue()
+            assertThat(inboxed(lateGrantEventId)).isTrue()
+        }
+        assertThat(status(awardId)).isEqualTo("REVOKED")
+        assertThat(version(awardId)).isEqualTo(2L)
+        assertThat(ownershipRows(awardId)).isEqualTo(1)
+        assertThat(profiles.get(userId).etag()).isEqualTo(etag)
+    }
+
+    @Test
+    fun `revocation event before the grant leaves a versioned tombstone and the late grant stays revoked`() {
+        val userId = newProfileId()
+        profiles.create(newProfileId(), userId)
+        val awardId = newProfileId()
+        val titleId = newProfileId()
+
+        val revocationEventId = newProfileId()
+        send(awardId, revokedEvent(revocationEventId, awardId, titleId, userId, "DEFINITION_DEACTIVATED"))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(inboxed(revocationEventId)).isTrue() }
+        assertThat(ownershipRows(awardId)).isZero()
+        assertThat(tombstone(awardId)).isEqualTo(
+            listOf("INACTIVE", 2L, REVOKED_AT, userId, titleId),
+        )
+        val etag = profiles.get(userId).etag()
+
+        val grantEventId = newProfileId()
+        send(awardId, titleAwardEvent(grantEventId, awardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(inboxed(grantEventId)).isTrue() }
+        assertThat(status(awardId)).isEqualTo("INACTIVE")
+        assertThat(version(awardId)).isEqualTo(2L)
+        assertThat(statusUpdatedAt(awardId)).isEqualTo(REVOKED_AT)
+        assertThat(titleOwnership.countActive(userId)).isZero()
+        assertThat(profiles.get(userId).etag()).isEqualTo(etag)
+
+        val token = "title-revoked-first-$userId"
+        stubToken(token, userId)
+        patchEquipment(token, """{"equippedTitleAwardId":"$awardId"}""").andExpect {
+            status { isConflict() }
+            jsonPath("$.code") { value("USER_TITLE_NOT_OWNED") }
+        }
+    }
+
+    @Test
+    fun `revocation event unequips the representative title and a new award can be owned again`() {
+        val userId = newProfileId()
+        profiles.create(newProfileId(), userId)
+        val awardId = newProfileId()
+        val titleId = newProfileId()
+        send(awardId, titleAwardEvent(newProfileId(), awardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(awardId)).isEqualTo("ACTIVE") }
+
+        val token = "title-revoked-equipped-$userId"
+        stubToken(token, userId)
+        patchEquipment(token, """{"equippedTitleAwardId":"$awardId"}""").andExpect { status { isOk() } }
+        assertThat(
+            profiles
+                .get(userId)
+                .equipment.equippedTitle
+                ?.awardId,
+        ).isEqualTo(awardId)
+        val etag = profiles.get(userId).etag()
+
+        send(awardId, revokedEvent(newProfileId(), awardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(awardId)).isEqualTo("REVOKED") }
+        assertThat(profiles.get(userId).equipment.equippedTitle).isNull()
+        assertThat(profiles.get(userId).etag()).isNotEqualTo(etag)
+
+        // Re-granting the same title to the same user comes with a new award id and is owned normally.
+        val newAwardId = newProfileId()
+        send(newAwardId, titleAwardEvent(newProfileId(), newAwardId, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(newAwardId)).isEqualTo("ACTIVE") }
+        assertThat(version(newAwardId)).isEqualTo(1L)
+        assertThat(status(awardId)).isEqualTo("REVOKED")
+        assertThat(titleOwnership.countActive(userId)).isEqualTo(1)
+        patchEquipment(token, """{"equippedTitleAwardId":"$newAwardId"}""").andExpect { status { isOk() } }
+    }
+
+    @Test
+    fun `user or title mismatch between grant and revocation goes to the dead letter topic`() {
+        val userId = newProfileId()
+        profiles.create(newProfileId(), userId)
+        val otherUser = newProfileId()
+
+        // Grant first, then a revocation for another user.
+        val grantedAward = newProfileId()
+        val grantedTitle = newProfileId()
+        send(grantedAward, titleAwardEvent(newProfileId(), grantedAward, grantedTitle, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(status(grantedAward)).isEqualTo("ACTIVE") }
+        val badRevocationId = newProfileId()
+        val badRevocation = revokedEvent(badRevocationId, grantedAward, grantedTitle, otherUser)
+
+        // Revocation first, then a grant of another title.
+        val revokedAward = newProfileId()
+        val revokedTitle = newProfileId()
+        val revocationEventId = newProfileId()
+        send(revokedAward, revokedEvent(revocationEventId, revokedAward, revokedTitle, userId))
+        await().atMost(TIMEOUT).untilAsserted { assertThat(inboxed(revocationEventId)).isTrue() }
+        val badGrantId = newProfileId()
+        val badGrant = titleAwardEvent(badGrantId, revokedAward, newProfileId(), userId)
+
+        val config =
+            mapOf(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG to broker.bootstrapServers,
+                ConsumerConfig.GROUP_ID_CONFIG to "title-mismatch-dlt-test",
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG to "earliest",
+            )
+        KafkaConsumer(config, StringDeserializer(), StringDeserializer()).use { consumer ->
+            consumer.subscribe(listOf("title.award.events.user-service.dlt"))
+            send(grantedAward, badRevocation)
+            send(revokedAward, badGrant)
+
+            val received = mutableListOf<Pair<String?, String?>>()
+            // The retry interval is one minute, so arrival within the timeout proves no retry happened.
+            await().atMost(TIMEOUT).untilAsserted {
+                consumer.poll(Duration.ofMillis(500)).forEach { received += it.key() to it.value() }
+                assertThat(received).contains(
+                    grantedAward.toString() to badRevocation,
+                    revokedAward.toString() to badGrant,
+                )
+            }
+        }
+        // Nothing was applied, and the rejected events were not marked processed.
+        assertThat(status(grantedAward)).isEqualTo("ACTIVE")
+        assertThat(version(grantedAward)).isEqualTo(1L)
+        assertThat(ownershipRows(revokedAward)).isZero()
+        assertThat(inboxed(badRevocationId)).isFalse()
+        assertThat(inboxed(badGrantId)).isFalse()
+    }
+
     private fun send(
         awardId: UUID,
         body: String,
@@ -265,6 +421,41 @@ class TitleAwardKafkaIntegrationTest {
             .query(String::class.java)
             .optional()
             .orElse(null)
+
+    private fun version(awardId: UUID): Long? =
+        jdbc
+            .sql("select event_version from profile_title_ownership where award_id = :awardId")
+            .param("awardId", awardId)
+            .query(Long::class.java)
+            .optional()
+            .orElse(null)
+
+    private fun statusUpdatedAt(awardId: UUID): Instant? =
+        jdbc
+            .sql("select status_updated_at from profile_title_ownership where award_id = :awardId")
+            .param("awardId", awardId)
+            .query { rs, _ -> rs.getObject(1, OffsetDateTime::class.java).toInstant() }
+            .optional()
+            .orElse(null)
+
+    private fun tombstone(awardId: UUID): List<Any?> =
+        jdbc
+            .sql(
+                """
+                select status, event_version, occurred_at, user_id, title_id
+                from profile_award_tombstone
+                where award_kind = 'TITLE' and award_id = :awardId
+                """.trimIndent(),
+            ).param("awardId", awardId)
+            .query { rs, _ ->
+                listOf(
+                    rs.getString("status"),
+                    rs.getLong("event_version"),
+                    rs.getObject("occurred_at", OffsetDateTime::class.java).toInstant(),
+                    rs.getObject("user_id", UUID::class.java),
+                    rs.getObject("title_id", UUID::class.java),
+                )
+            }.single()
 
     private fun ownershipRows(awardId: UUID): Int =
         jdbc
@@ -337,9 +528,40 @@ class TitleAwardKafkaIntegrationTest {
         }
         """.trimIndent()
 
+    private fun revokedEvent(
+        eventId: UUID,
+        awardId: UUID,
+        titleId: UUID,
+        userId: UUID,
+        reasonCode: String = "OPERATOR_REVOKED",
+    ): String =
+        """
+        {
+          "specversion":"1.0",
+          "id":"$eventId",
+          "source":"/reward-service",
+          "type":"title.award.revoked.v1",
+          "subject":"title-award/$awardId",
+          "time":"$REVOKED_AT",
+          "datacontenttype":"application/json",
+          "dataschema":"urn:team-jegl:contracts:reward-service:event:title.award.revoked.v1",
+          "partitionkey":"$awardId",
+          "data":{
+            "awardId":"$awardId",
+            "titleId":"$titleId",
+            "userId":"$userId",
+            "version":2,
+            "revocationId":"${newProfileId()}",
+            "reasonCode":"$reasonCode",
+            "revokedAt":"$REVOKED_AT"
+          }
+        }
+        """.trimIndent()
+
     companion object {
         private val TIMEOUT: Duration = Duration.ofSeconds(30)
         private const val RACE_ROUNDS = 20
+        private val REVOKED_AT: Instant = Instant.parse("2026-12-20T00:00:00Z")
 
         @Container
         @JvmStatic

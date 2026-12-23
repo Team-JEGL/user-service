@@ -20,9 +20,12 @@ import java.util.UUID
 internal const val TITLE_AWARD_TOPIC = "title.award.events"
 internal const val TITLE_AWARD_LISTENER_ID = "user-service-title"
 private const val TITLE_AWARD_GRANTED = "title.award.granted.v1"
+private const val TITLE_AWARD_REVOKED = "title.award.revoked.v1"
 private const val TITLE_AWARD_KIND = "TITLE"
 private const val TITLE_SERVICE_SOURCE = "/reward-service"
-private const val TITLE_AWARD_SCHEMA = "urn:team-jegl:contracts:reward-service:event:$TITLE_AWARD_GRANTED"
+private const val TITLE_SCHEMA_PREFIX = "urn:team-jegl:contracts:reward-service:event:"
+private const val TITLE_GRANT_VERSION = 1L
+private const val TITLE_REVOCATION_VERSION = 2L
 
 internal class InvalidTitleAwardEvent(
     message: String = "Invalid title award event",
@@ -44,6 +47,23 @@ data class TitleAwardGrant(
     val grantedAt: Instant,
 )
 
+data class TitleAwardRevocation(
+    val eventId: UUID,
+    val awardId: UUID,
+    val titleId: UUID,
+    val userId: UUID,
+    val version: Long,
+    val status: TitleOwnershipStatus,
+    val revokedAt: Instant,
+)
+
+/** Maps a revocation reason code to the terminal status; unknown codes are still revocations. */
+internal fun titleRevocationStatus(reasonCode: String): TitleOwnershipStatus =
+    when (reasonCode) {
+        "DEFINITION_DEACTIVATED" -> TitleOwnershipStatus.INACTIVE
+        else -> TitleOwnershipStatus.REVOKED
+    }
+
 data class OwnedTitleAward(
     val awardId: UUID,
     val titleId: UUID,
@@ -52,9 +72,10 @@ data class OwnedTitleAward(
 )
 
 /**
- * Validates and applies `title.award.granted.v1` events (common-contracts 1.5.0) into the local
- * ownership Read Model. The Kafka listener stays stopped unless `user.title-award.consumer.enabled`
- * is true, because the topic, consumer group and DLT are provisioned separately by infrastructure.
+ * Validates and applies `title.award.granted.v1` and `title.award.revoked.v1` events
+ * (common-contracts 1.6.0) into the local ownership Read Model. The Kafka listener stays stopped unless
+ * `user.title-award.consumer.enabled` is true, because the topic, consumer group and DLT are provisioned
+ * separately by infrastructure.
  * Invalid envelopes and null-value records are not retried and go to the title DLT.
  */
 @Component
@@ -72,7 +93,7 @@ class TitleAwardEventHandler(
         @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) key: String?,
         @Payload(required = false) body: String?,
     ) {
-        // The 1.5.0 contract defines no revocation message, so a null-value record is not a revocation.
+        // Revocation is its own event type, so a null-value record is never a revocation.
         if (body == null) invalidTitleEvent("Null title award record")
         handle(key, body)
     }
@@ -82,9 +103,11 @@ class TitleAwardEventHandler(
         body: String,
     ): Boolean {
         val event = parseEvent(body)
-        if (event.path("type").asString("") != TITLE_AWARD_GRANTED) return false
-        val grant = parseGrant(event, key)
-        return ownership.recordGrant(grant)
+        return when (event.path("type").asString("")) {
+            TITLE_AWARD_GRANTED -> ownership.recordGrant(parseGrant(event, key))
+            TITLE_AWARD_REVOKED -> ownership.recordRevocation(parseRevocation(event, key))
+            else -> false
+        }
     }
 
     private fun parseEvent(body: String): JsonNode {
@@ -108,8 +131,8 @@ class TitleAwardEventHandler(
         val awardId = requireUuid7(data.path("awardId"), "awardId")
         val titleId = requireUuid7(data.path("titleId"), "titleId")
         val userId = requireUuid7(data.path("userId"), "userId")
-        validateEnvelope(event, awardId.toString(), key)
-        val version = parseVersion(data.path("version"))
+        validateEnvelope(event, TITLE_AWARD_GRANTED, awardId.toString(), key)
+        val version = parseVersion(data.path("version"), TITLE_GRANT_VERSION)
         val grantedAt = parseInstant(data.path("grantedAt"))
         return TitleAwardGrant(
             eventId = eventId,
@@ -121,8 +144,40 @@ class TitleAwardEventHandler(
         )
     }
 
+    private fun parseRevocation(
+        event: JsonNode,
+        key: String?,
+    ): TitleAwardRevocation {
+        val data = event.path("data")
+        if (!data.isObject) invalidTitleEvent("Missing title award data")
+        val eventId = requireUuid7(event.path("id"), "id")
+        val awardId = requireUuid7(data.path("awardId"), "awardId")
+        val titleId = requireUuid7(data.path("titleId"), "titleId")
+        val userId = requireUuid7(data.path("userId"), "userId")
+        validateEnvelope(event, TITLE_AWARD_REVOKED, awardId.toString(), key)
+        val version = parseVersion(data.path("version"), TITLE_REVOCATION_VERSION)
+        // Unknown reason codes are a backward-compatible addition and still mean "revoked".
+        val reasonCode =
+            data
+                .path("reasonCode")
+                .takeIf { it.isString && it.asString("").isNotBlank() }
+                ?.asString("")
+                ?: invalidTitleEvent("Invalid reasonCode")
+        val revokedAt = parseInstant(data.path("revokedAt"))
+        return TitleAwardRevocation(
+            eventId = eventId,
+            awardId = awardId,
+            titleId = titleId,
+            userId = userId,
+            version = version,
+            status = titleRevocationStatus(reasonCode),
+            revokedAt = revokedAt,
+        )
+    }
+
     private fun validateEnvelope(
         event: JsonNode,
+        type: String,
         awardId: String,
         key: String?,
     ) {
@@ -133,13 +188,16 @@ class TitleAwardEventHandler(
                 event.path("source").asString("") == TITLE_SERVICE_SOURCE &&
                 event.path("specversion").asString("") == "1.0" &&
                 event.path("datacontenttype").asString("") == "application/json" &&
-                event.path("dataschema").asString("") == TITLE_AWARD_SCHEMA &&
+                event.path("dataschema").asString("") == TITLE_SCHEMA_PREFIX + type &&
                 isValidTitleInstant(event.path("time"))
         if (!valid) invalidTitleEvent("Invalid title award envelope")
     }
 
-    private fun parseVersion(node: JsonNode): Long {
-        if (!node.isIntegralNumber || !node.canConvertToLong() || node.asLong() != 1L) {
+    private fun parseVersion(
+        node: JsonNode,
+        expected: Long,
+    ): Long {
+        if (!node.isIntegralNumber || !node.canConvertToLong() || node.asLong() != expected) {
             invalidTitleEvent("Invalid version")
         }
         return node.asLong()
@@ -170,19 +228,32 @@ private fun invalidTitleEvent(message: String): Nothing = throw InvalidTitleAwar
 class TitleOwnership(
     private val jdbc: JdbcClient,
     private val outbox: ProfileOutbox,
+    private val tombstones: TitleAwardTombstones,
 ) {
+    /**
+     * Applies a grant (version 1). A grant never overwrites a stored state: an existing row already has
+     * version >= 1. When a revocation arrived first, the grant is stored in the tombstone's terminal status
+     * with the tombstone's version, so a later re-delivery cannot reactivate it. A grant whose user or
+     * title differs from the stored award or tombstone is a contract violation and goes to the DLT.
+     */
     @Transactional
     fun recordGrant(grant: TitleAwardGrant): Boolean {
-        val inboxInserted =
-            jdbc
-                .sql("insert into profile_title_inbox(event_id) values (:id) on conflict do nothing")
-                .param("id", grant.eventId)
-                .update()
-        if (inboxInserted == 0) return false
+        if (!jdbc.markTitleEventInboxed(grant.eventId)) return false
 
         lockAward(grant.awardId)
+        return findAward(grant.awardId)?.let { existing ->
+            requireSameSubject(existing.userId, existing.titleId, grant.userId, grant.titleId)
+            false
+        } ?: insertGrant(grant)
+    }
+
+    private fun insertGrant(grant: TitleAwardGrant): Boolean {
         // A revocation recorded before this grant arrived keeps the award in its terminal status.
-        val tombstone = findTombstone(grant.awardId)
+        val tombstone = tombstones.find(grant.awardId)
+        if (tombstone?.userId != null && tombstone.titleId != null) {
+            requireSameSubject(tombstone.userId, tombstone.titleId, grant.userId, grant.titleId)
+        }
+        val version = maxOf(grant.version, tombstone?.version ?: grant.version)
         val inserted =
             jdbc
                 .sql(
@@ -199,18 +270,35 @@ class TitleOwnership(
                 ).param("awardId", grant.awardId)
                 .param("titleId", grant.titleId)
                 .param("userId", grant.userId)
-                .param("version", grant.version)
+                .param("version", version)
                 .param("status", (tombstone?.status ?: TitleOwnershipStatus.ACTIVE).name)
                 .param("grantedAt", OffsetDateTime.ofInstant(grant.grantedAt, ZoneOffset.UTC))
                 .param("statusUpdatedAt", tombstone?.occurredAt)
                 .update()
-        if (inserted == 1 && tombstone == null) {
-            jdbc
-                .sql("update profile set revision = revision + 1 where user_id = :userId")
-                .param("userId", grant.userId)
-                .update()
-        }
+        if (inserted == 1 && tombstone == null) jdbc.bumpProfileRevision(grant.userId)
         return inserted == 1
+    }
+
+    /**
+     * Applies `title.award.revoked.v1` (version 2). Only an event newer than the stored version is applied.
+     * If the grant has not arrived yet, a tombstone with the revocation's version, time, user and title is
+     * recorded and the record is acknowledged. Returns true when an ownership row changed.
+     */
+    @Transactional
+    fun recordRevocation(revocation: TitleAwardRevocation): Boolean {
+        if (!jdbc.markTitleEventInboxed(revocation.eventId)) return false
+
+        lockAward(revocation.awardId)
+        val existing = findAward(revocation.awardId)
+        if (existing == null) {
+            tombstones.recordRevocation(revocation)
+        } else {
+            requireSameSubject(existing.userId, existing.titleId, revocation.userId, revocation.titleId)
+        }
+        // Only an event newer than the stored state is applied (a grant is 1, a revocation 2).
+        val applied = existing != null && existing.version < revocation.version
+        if (applied) terminate(requireNotNull(existing), revocation.status, revocation.version, revocation.revokedAt)
+        return applied
     }
 
     fun findActiveAward(
@@ -250,62 +338,62 @@ class TitleOwnership(
     ): Boolean {
         require(status != TitleOwnershipStatus.ACTIVE) { "Deactivation status must not be ACTIVE" }
         lockAward(awardId)
-        val userId =
-            jdbc
-                .sql("select user_id from profile_title_ownership where award_id = :awardId")
-                .param("awardId", awardId)
-                .query(UUID::class.java)
-                .optional()
-                .orElse(null)
-        if (userId == null) {
-            recordTombstone(awardId, status)
-            return false
-        }
+        val existing = findAward(awardId)
+        if (existing == null) tombstones.recordDeactivation(awardId, status)
+        val active = existing?.status == TitleOwnershipStatus.ACTIVE
+        if (active) terminate(requireNotNull(existing), status, version = null, at = null)
+        return active
+    }
 
+    /**
+     * Moves an award to a terminal [status]. If it was active, unequips it wherever it is equipped and
+     * bumps the profile revision (publishing a profile update when equipment changed).
+     */
+    private fun terminate(
+        award: StoredTitleAward,
+        status: TitleOwnershipStatus,
+        version: Long?,
+        at: Instant?,
+    ) {
         // Serialize with profile/equipment mutations using the same lock order (profile first).
         jdbc
             .sql("select user_id from profile where user_id = :userId for update")
-            .param("userId", userId)
+            .param("userId", award.userId)
             .query(UUID::class.java)
             .optional()
 
-        val deactivated =
+        jdbc
+            .sql(
+                """
+                update profile_title_ownership
+                set status = :status,
+                    event_version = coalesce(cast(:version as bigint), event_version),
+                    status_updated_at = coalesce(cast(:at as timestamptz), clock_timestamp())
+                where award_id = :awardId
+                """.trimIndent(),
+            ).param("awardId", award.awardId)
+            .param("status", status.name)
+            .param("version", version)
+            .param("at", at?.let { OffsetDateTime.ofInstant(it, ZoneOffset.UTC) })
+            .update()
+        if (award.status != TitleOwnershipStatus.ACTIVE) return
+
+        val unequipped =
             jdbc
                 .sql(
                     """
-                    update profile_title_ownership
-                    set status = :status, status_updated_at = clock_timestamp()
-                    where award_id = :awardId and status = 'ACTIVE'
+                    update profile_equipment
+                    set equipped_title_award_id = null,
+                        equipped_title_id = null,
+                        version = version + 1,
+                        updated_at = clock_timestamp()
+                    where equipped_title_award_id = :awardId
+                    returning equipment_id
                     """.trimIndent(),
-                ).param("awardId", awardId)
-                .param("status", status.name)
-                .update()
-        if (deactivated > 0) {
-            val unequipped =
-                jdbc
-                    .sql(
-                        """
-                        update profile_equipment
-                        set equipped_title_award_id = null,
-                            equipped_title_id = null,
-                            version = version + 1,
-                            updated_at = clock_timestamp()
-                        where equipped_title_award_id = :awardId
-                        returning equipment_id
-                        """.trimIndent(),
-                    ).param("awardId", awardId)
-                    .query { rs, _ -> rs.getObject(1, UUID::class.java) }
-                    .list()
-            if (unequipped.isNotEmpty()) {
-                notifyUnequip(userId)
-            } else {
-                jdbc
-                    .sql("update profile set revision = revision + 1 where user_id = :userId")
-                    .param("userId", userId)
-                    .update()
-            }
-        }
-        return deactivated > 0
+                ).param("awardId", award.awardId)
+                .query { rs, _ -> rs.getObject(1, UUID::class.java) }
+                .list()
+        if (unequipped.isNotEmpty()) notifyUnequip(award.userId) else jdbc.bumpProfileRevision(award.userId)
     }
 
     /**
@@ -320,43 +408,32 @@ class TitleOwnership(
             .single()
     }
 
-    private fun recordTombstone(
-        awardId: UUID,
-        status: TitleOwnershipStatus,
-    ) {
+    private fun findAward(awardId: UUID): StoredTitleAward? =
         jdbc
             .sql(
                 """
-                insert into profile_award_tombstone(award_kind, award_id, status)
-                values (:kind, :awardId, :status)
-                on conflict (award_kind, award_id) do nothing
+                select award_id, title_id, user_id, status, event_version
+                from profile_title_ownership
+                where award_id = :awardId
                 """.trimIndent(),
-            ).param("kind", TITLE_AWARD_KIND)
-            .param("awardId", awardId)
-            .param("status", status.name)
-            .update()
-    }
-
-    private fun findTombstone(awardId: UUID): AwardTombstone? =
-        jdbc
-            .sql(
-                """
-                select status, occurred_at from profile_award_tombstone
-                where award_kind = :kind and award_id = :awardId
-                """.trimIndent(),
-            ).param("kind", TITLE_AWARD_KIND)
-            .param("awardId", awardId)
+            ).param("awardId", awardId)
             .query { rs, _ ->
-                AwardTombstone(
+                StoredTitleAward(
+                    awardId = rs.getObject("award_id", UUID::class.java),
+                    titleId = rs.getObject("title_id", UUID::class.java),
+                    userId = rs.getObject("user_id", UUID::class.java),
                     status = TitleOwnershipStatus.valueOf(rs.getString("status")),
-                    occurredAt = rs.getObject("occurred_at", OffsetDateTime::class.java),
+                    version = rs.getLong("event_version"),
                 )
             }.optional()
             .orElse(null)
 
-    private data class AwardTombstone(
+    private data class StoredTitleAward(
+        val awardId: UUID,
+        val titleId: UUID,
+        val userId: UUID,
         val status: TitleOwnershipStatus,
-        val occurredAt: OffsetDateTime,
+        val version: Long,
     )
 
     private fun notifyUnequip(userId: UUID) {
@@ -375,6 +452,116 @@ class TitleOwnership(
                 .orElse(null)
                 ?.toInstant()
         if (updatedAt != null) outbox.updated(userId, updatedAt)
+    }
+}
+
+/** Terminal states recorded for title awards whose grant has not arrived yet (V11, V12). */
+@Component
+class TitleAwardTombstones(
+    private val jdbc: JdbcClient,
+) {
+    fun recordDeactivation(
+        awardId: UUID,
+        status: TitleOwnershipStatus,
+    ) {
+        jdbc
+            .sql(
+                """
+                insert into profile_award_tombstone(award_kind, award_id, status)
+                values (:kind, :awardId, :status)
+                on conflict (award_kind, award_id) do nothing
+                """.trimIndent(),
+            ).param("kind", TITLE_AWARD_KIND)
+            .param("awardId", awardId)
+            .param("status", status.name)
+            .update()
+    }
+
+    /**
+     * Records (or upgrades an unversioned) tombstone for a revocation that arrived before its grant.
+     * An existing tombstone with an equal or newer version is kept as is.
+     */
+    fun recordRevocation(revocation: TitleAwardRevocation) {
+        val existing = find(revocation.awardId)
+        if (existing?.userId != null && existing.titleId != null) {
+            requireSameSubject(existing.userId, existing.titleId, revocation.userId, revocation.titleId)
+        }
+        jdbc
+            .sql(
+                """
+                insert into profile_award_tombstone(
+                    award_kind, award_id, status, event_version, occurred_at, user_id, title_id
+                )
+                values (:kind, :awardId, :status, :version, :occurredAt, :userId, :titleId)
+                on conflict (award_kind, award_id) do update
+                set status = excluded.status,
+                    event_version = excluded.event_version,
+                    occurred_at = excluded.occurred_at,
+                    user_id = excluded.user_id,
+                    title_id = excluded.title_id
+                where profile_award_tombstone.event_version is null
+                    or profile_award_tombstone.event_version < excluded.event_version
+                """.trimIndent(),
+            ).param("kind", TITLE_AWARD_KIND)
+            .param("awardId", revocation.awardId)
+            .param("status", revocation.status.name)
+            .param("version", revocation.version)
+            .param("occurredAt", OffsetDateTime.ofInstant(revocation.revokedAt, ZoneOffset.UTC))
+            .param("userId", revocation.userId)
+            .param("titleId", revocation.titleId)
+            .update()
+    }
+
+    fun find(awardId: UUID): AwardTombstone? =
+        jdbc
+            .sql(
+                """
+                select status, event_version, occurred_at, user_id, title_id
+                from profile_award_tombstone
+                where award_kind = :kind and award_id = :awardId
+                """.trimIndent(),
+            ).param("kind", TITLE_AWARD_KIND)
+            .param("awardId", awardId)
+            .query { rs, _ ->
+                AwardTombstone(
+                    status = TitleOwnershipStatus.valueOf(rs.getString("status")),
+                    version = rs.getLong("event_version").takeUnless { rs.wasNull() },
+                    occurredAt = rs.getObject("occurred_at", OffsetDateTime::class.java),
+                    userId = rs.getObject("user_id", UUID::class.java),
+                    titleId = rs.getObject("title_id", UUID::class.java),
+                )
+            }.optional()
+            .orElse(null)
+}
+
+data class AwardTombstone(
+    val status: TitleOwnershipStatus,
+    val version: Long?,
+    val occurredAt: OffsetDateTime,
+    val userId: UUID?,
+    val titleId: UUID?,
+)
+
+private fun JdbcClient.markTitleEventInboxed(eventId: UUID): Boolean =
+    sql("insert into profile_title_inbox(event_id) values (:id) on conflict do nothing")
+        .param("id", eventId)
+        .update() == 1
+
+private fun JdbcClient.bumpProfileRevision(userId: UUID) {
+    sql("update profile set revision = revision + 1 where user_id = :userId")
+        .param("userId", userId)
+        .update()
+}
+
+/** Same awardId with a different user or title is a contract violation: rolled back and sent to the DLT. */
+private fun requireSameSubject(
+    storedUserId: UUID,
+    storedTitleId: UUID,
+    userId: UUID,
+    titleId: UUID,
+) {
+    if (storedUserId != userId || storedTitleId != titleId) {
+        invalidTitleEvent("Title award subject mismatch")
     }
 }
 

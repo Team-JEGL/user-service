@@ -77,13 +77,16 @@ class TitleAwardEventHandlerTest {
     }
 
     @Test
-    fun `contract revocation fixtures map reason codes and unknown codes to revocation`() {
+    fun `contract revocation fixtures map reason codes and leniently accepted fixtures to revocation`() {
         val expected =
             mapOf(
                 "valid-operator-revoked" to TitleOwnershipStatus.REVOKED,
                 "valid-policy-violation" to TitleOwnershipStatus.REVOKED,
                 "valid-definition-deactivated-with-causation" to TitleOwnershipStatus.INACTIVE,
                 "invalid-unlisted-reason-code" to TitleOwnershipStatus.REVOKED,
+                "invalid-causationid" to TitleOwnershipStatus.REVOKED,
+                "invalid-free-text-reason" to TitleOwnershipStatus.REVOKED,
+                "invalid-missing-revocation-id" to TitleOwnershipStatus.REVOKED,
             )
         for ((name, status) in expected) {
             val ownership = mock(TitleOwnership::class.java)

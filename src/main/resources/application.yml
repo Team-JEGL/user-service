@@ -31,6 +31,10 @@ storage:
     formats: JPEG,PNG,WEBP
     presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}
 user:
+  profile:
+    search:
+      # Required, at least 32 characters, from a secret store. Startup fails without it (opaque search cursors).
+      cursor-secret: ${USER_PROFILE_SEARCH_CURSOR_SECRET:}
   # social-service internal relationship lookup for FOLLOWERS visibility (D-V41-91, Issue #8).
   # Unset base-url, token-url or client-key keeps FOLLOWERS fields hidden from everyone but the owner (fail-closed).
   social:

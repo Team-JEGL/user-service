@@ -202,7 +202,10 @@ class SocialStub : AutoCloseable {
             }
 
             Mode.EXTRA_FIELD -> {
-                200 to body(items.map { item -> item + ("muted" to false) })
+                200 to
+                    json.writeValueAsString(
+                        mapOf("items" to items.map { item -> item + ("muted" to false) }, "nextVersion" to 2),
+                    )
             }
 
             Mode.OVERSIZED -> {

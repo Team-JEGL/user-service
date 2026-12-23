@@ -1,10 +1,10 @@
 package com.github.teamjegl.user.profile
 
+import com.github.teamjegl.user.profile.ProfileSearchCursors.Position
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
-import java.util.Base64
 import java.util.UUID
 
 /**
@@ -53,6 +53,7 @@ class ProfileSearch(
     private val jdbc: JdbcClient,
     private val equipmentStore: ProfileEquipmentStore,
     private val viewerRelation: ProfileViewerRelationPort,
+    private val cursors: ProfileSearchCursors,
 ) {
     /** Nickname prefix search; `FOLLOWERS` nicknames appear only to confirmed followers (see [Scan]). */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -65,7 +66,7 @@ class ProfileSearch(
         if (!nicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
         val upper = prefixUpperBound(query) ?: invalid("#/query/query")
-        val scan = Scan(viewer, query, upper, limit, cursor?.let { decode(it, query) })
+        val scan = Scan(viewer, query, upper, limit, cursor?.let { decode(viewer, query, it) })
         scan.run()
         val page = scan.visible.take(limit)
         val equipmentByUser = equipmentStore.loadByUserIds(page.map { it.match.profile.userId })
@@ -74,7 +75,7 @@ class ProfileSearch(
                 val equipment = equipmentByUser[match.profile.userId] ?: ProfileEquipment()
                 match.profile.copy(equipment = equipment).publicView(viewer, follower)
             },
-            scan.resumeAt()?.let { encode(query, it) },
+            scan.resumeAt()?.let { cursors.encode(viewer, query, it) },
             scan.hasNext,
         )
     }
@@ -87,7 +88,8 @@ class ProfileSearch(
      * later batches skip the call. A page never holds more than `limit` items and the cursor always points at the
      * last row the client may resume after, so no visible row is skipped or repeated. Scanning stops after
      * [MAX_SCAN_BATCHES] batches; if that happens before the page fills, the page is short, `hasNext` is true and
-     * the cursor points at the last scanned row.
+     * the cursor points at the last scanned row. That row may be hidden from the viewer, which is why every cursor
+     * is encrypted and bound to the viewer and query by [ProfileSearchCursors].
      */
     private inner class Scan(
         private val viewer: UUID,
@@ -153,37 +155,16 @@ class ProfileSearch(
             .query { row, _ -> Match(row.toProfile(), row.getInt("match_rank")) }
             .list()
 
-    private fun encode(
-        query: String,
-        position: Position,
-    ): String =
-        Base64.getUrlEncoder().withoutPadding().encodeToString(
-            "$query:${position.rank}:${position.userId}".toByteArray(),
-        )
-
-    private fun invalidCursor(): Nothing = invalid("#/query/cursor", "PAGINATION_CURSOR_INVALID")
-
     private fun decode(
-        cursor: String,
+        viewer: UUID,
         query: String,
+        cursor: String,
     ): Position {
         if (cursor.length !in 1..MAX_CURSOR_LENGTH) invalidCursor()
-        val parts =
-            try {
-                Base64
-                    .getUrlDecoder()
-                    .decode(cursor)
-                    .decodeToString()
-                    .split(':')
-            } catch (_: IllegalArgumentException) {
-                invalidCursor()
-            }
-        if (parts.size != CURSOR_PARTS || parts[0] != query) invalidCursor()
-        if (parts[1] !in setOf("0", "1") || !uuid7.matches(parts[2])) {
-            invalidCursor()
-        }
-        return Position(parts[1].toInt(), UUID.fromString(parts[2]))
+        return cursors.decode(viewer, query, cursor) ?: invalidCursor()
     }
+
+    private fun invalidCursor(): Nothing = invalid("#/query/cursor", "PAGINATION_CURSOR_INVALID")
 
     private data class Match(
         val profile: Profile,
@@ -202,13 +183,7 @@ class ProfileSearch(
         val follower: Boolean,
     )
 
-    private data class Position(
-        val rank: Int,
-        val userId: UUID,
-    )
-
     private companion object {
-        const val CURSOR_PARTS = 3
         const val MAX_LIMIT = 100
         const val MAX_CURSOR_LENGTH = 512
 

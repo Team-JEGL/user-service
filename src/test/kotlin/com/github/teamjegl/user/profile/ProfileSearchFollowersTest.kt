@@ -1,6 +1,7 @@
 package com.github.teamjegl.user.profile
 
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
@@ -12,6 +13,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.postgresql.PostgreSQLContainer
+import java.nio.ByteBuffer
+import java.util.Base64
 import java.util.UUID
 
 /** Issue #8: FOLLOWERS nicknames reach followers only, with exact page sizes and cursors. */
@@ -31,7 +34,8 @@ class ProfileSearchFollowersTest {
             calls += ownerIds.toList()
             if (available) ownerIds.filter { it in followees }.toSet() else null
         }
-    private val search by lazy { ProfileSearch(jdbc, mock(ProfileEquipmentStore::class.java), port) }
+    private val cursors = ProfileSearchCursors("test-secret-".repeat(4))
+    private val search by lazy { ProfileSearch(jdbc, mock(ProfileEquipmentStore::class.java), port, cursors) }
 
     @BeforeAll
     fun migrateAndSeed() {
@@ -124,6 +128,43 @@ class ProfileSearchFollowersTest {
     }
 
     @Test
+    fun `cursors that stop on hidden rows reveal neither the hidden user nor the nickname`() {
+        followees.clear()
+        val hidden = (101..130).map(::id)
+        val issued = mutableListOf<String>()
+        var cursor: String? = null
+        do {
+            val page = search.search(viewer, "Gap", 1, cursor)
+            cursor = page.nextCursor
+            cursor?.let { issued += it }
+        } while (page.hasNext)
+
+        // The scan budget makes some cursors resume after a hidden row; those are the ones that must stay opaque.
+        val positions = issued.map { requireNotNull(cursors.decode(viewer, "Gap", it)) }
+        assertThat(positions.map { it.userId }).containsAnyElementsOf(hidden)
+        for (value in issued) {
+            val bytes = Base64.getUrlDecoder().decode(value)
+            val text = bytes.decodeToString()
+            assertThat(text).doesNotContain("Gap")
+            for (userId in hidden + id(100) + id(131)) {
+                assertThat(text).doesNotContain(userId.toString()).doesNotContain(userId.toString().takeLast(12))
+                assertThat(bytes.asList().windowed(UUID_BYTES)).doesNotContain(raw(userId).asList())
+            }
+        }
+        // A cursor is bound to the viewer and the query and cannot be forged or altered.
+        val sample = issued.first()
+        val other = id(998)
+        assertThatProblem { search.search(other, "Gap", 1, sample) }
+        assertThatProblem { search.search(viewer, "Gap_", 1, sample) }
+        val flipped = Base64.getUrlDecoder().decode(sample).also { it[it.size - 1] = (it.last() + 1).toByte() }
+        assertThatProblem { search.search(viewer, "Gap", 1, base64(flipped)) }
+        val legacy = "Gap:1:${hidden.first()}".encodeToByteArray()
+        assertThatProblem { search.search(viewer, "Gap", 1, base64(legacy)) }
+        val foreign = ProfileSearchCursors("another-secret-".repeat(3)).encode(viewer, "Gap", positions.first())
+        assertThatProblem { search.search(viewer, "Gap", 1, foreign) }
+    }
+
+    @Test
     fun `the last full page reports no next page`() {
         val page = search.search(viewer, "Fol_b", 2, null)
 
@@ -176,11 +217,27 @@ class ProfileSearchFollowersTest {
             .update()
     }
 
+    private fun assertThatProblem(call: () -> Unit) {
+        assertThatThrownBy(call).isInstanceOfSatisfying(ProfileProblem::class.java) {
+            assertThat(it.code).isEqualTo("PAGINATION_CURSOR_INVALID")
+        }
+    }
+
+    private fun base64(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+    private fun raw(id: UUID): ByteArray =
+        ByteBuffer
+            .allocate(UUID_BYTES)
+            .putLong(id.mostSignificantBits)
+            .putLong(id.leastSignificantBits)
+            .array()
+
     private fun id(index: Int): UUID = UUID.fromString("01a22161-fe80-7000-8000-%012d".format(index))
 
     companion object {
         @Container
         @JvmStatic
         val postgres = PostgreSQLContainer("postgres:17-alpine")
+        private const val UUID_BYTES = 16
     }
 }

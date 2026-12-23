@@ -6,8 +6,22 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
+import java.net.Authenticator
+import java.net.CookieHandler
+import java.net.ProxySelector
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.time.Clock
+import java.time.Duration
+import java.util.Optional
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLParameters
 
 class SocialViewerRelationsTest {
     private val social = SocialStub()
@@ -88,7 +102,7 @@ class SocialViewerRelationsTest {
         SocialStub.Mode::class,
         names = [
             "ERROR_500", "ERROR_503", "UNAUTHORIZED", "FORBIDDEN", "MALFORMED", "MISSING_ITEM", "REORDERED",
-            "EXTRA_FIELD", "HTML", "OVERSIZED", "TOKEN_FAILS",
+            "HTML", "OVERSIZED", "TOKEN_FAILS",
         ],
     )
     fun `failures return null so FOLLOWERS stays hidden`(mode: SocialStub.Mode) {
@@ -100,6 +114,22 @@ class SocialViewerRelationsTest {
 
         social.mode = SocialStub.Mode.OK
         assertThat(relations.confirmedFollowees(viewer, listOf(followed))).containsExactly(followed)
+    }
+
+    @Test
+    fun `unknown response fields are ignored while the item list stays strict`() {
+        social.mode = SocialStub.Mode.EXTRA_FIELD
+
+        assertThat(relations.confirmedFollowees(viewer, listOf(followed, stranger, blocked))).containsExactly(followed)
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [true, false])
+    fun `an Error or a missing cause from the HTTP client still fails closed`(withError: Boolean) {
+        val failure = ExecutionException(if (withError) StackOverflowError() else null)
+        val broken = SocialViewerRelations(social.settings(), Clock.systemUTC(), FailingHttpClient(failure))
+
+        assertThat(broken.confirmedFollowees(viewer, listOf(followed))).isNull()
     }
 
     @Test
@@ -140,4 +170,49 @@ class SocialViewerRelationsTest {
         assertThat(port.confirmedFollowees(viewer, listOf(followed))).isNull()
         assertThat(port.isFollower(followed, viewer)).isFalse()
     }
+}
+
+/** An [HttpClient] whose every async exchange fails with [failure] as delivered by `CompletableFuture.get`. */
+private class FailingHttpClient(
+    private val failure: ExecutionException,
+) : HttpClient() {
+    override fun cookieHandler(): Optional<CookieHandler> = Optional.empty()
+
+    override fun connectTimeout(): Optional<Duration> = Optional.empty()
+
+    override fun followRedirects(): Redirect = Redirect.NEVER
+
+    override fun proxy(): Optional<ProxySelector> = Optional.empty()
+
+    override fun sslContext(): SSLContext = SSLContext.getDefault()
+
+    override fun sslParameters(): SSLParameters = SSLParameters()
+
+    override fun authenticator(): Optional<Authenticator> = Optional.empty()
+
+    override fun version(): Version = Version.HTTP_1_1
+
+    override fun executor(): Optional<Executor> = Optional.empty()
+
+    override fun <T> send(
+        request: HttpRequest,
+        handler: HttpResponse.BodyHandler<T>,
+    ): HttpResponse<T> = throw UnsupportedOperationException()
+
+    override fun <T> sendAsync(
+        request: HttpRequest,
+        handler: HttpResponse.BodyHandler<T>,
+    ): CompletableFuture<HttpResponse<T>> =
+        object : CompletableFuture<HttpResponse<T>>() {
+            override fun get(
+                timeout: Long,
+                unit: java.util.concurrent.TimeUnit,
+            ): HttpResponse<T> = throw failure
+        }
+
+    override fun <T> sendAsync(
+        request: HttpRequest,
+        handler: HttpResponse.BodyHandler<T>,
+        pushPromiseHandler: HttpResponse.PushPromiseHandler<T>?,
+    ): CompletableFuture<HttpResponse<T>> = sendAsync(request, handler)
 }

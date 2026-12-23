@@ -1,0 +1,6 @@
+# Test-only overrides layered on top of src/main/resources/application.yml.
+user:
+  profile:
+    search:
+      # A fresh random secret per test JVM; no real secret is ever committed.
+      cursor-secret: ${random.value}${random.value}

@@ -83,7 +83,8 @@ class SocialRelationConfiguration {
  * Every call is bounded by [SocialRelationSettings.timeout] end to end (permit, token, request and body), and the
  * response body is capped at [MAX_RESPONSE_BYTES]. Any failure — timeout, connection error, non-200 status
  * (including 401/403/429/5xx), wrong content type, oversized or malformed body, or an item list that does not match
- * the request exactly — returns null so callers hide `FOLLOWERS` fields. Blocks in either direction count as
+ * the request exactly — returns null so callers hide `FOLLOWERS` fields. Unknown fields at either level are ignored,
+ * so social-service may add fields without breaking the lookup. Blocks in either direction count as
  * "not a follower"; the response never tells which side blocked, and neither does this adapter.
  */
 class SocialViewerRelations(
@@ -145,9 +146,9 @@ class SocialViewerRelations(
             failed(progress[0], failure.javaClass.simpleName)
         } catch (failure: IllegalStateException) {
             failed(progress[0], failure.javaClass.simpleName)
-        } catch (_: RuntimeException) {
+        } catch (_: Exception) {
             // The port must never throw: anything unexpected is still "not confirmed".
-            failed(progress[0], "RuntimeException")
+            failed(progress[0], "Exception")
         }
     }
 
@@ -168,11 +169,12 @@ class SocialViewerRelations(
         if (response.statusCode() == HttpURLConnection.HTTP_UNAUTHORIZED) tokens.reject(token)
         val root = json(response)
         val items = root.get("items")
-        check(root.size() == 1 && items != null && items.isArray && items.size() == owners.size)
+        // Unknown fields are ignored (forward compatible); the item list itself must match the request exactly.
+        check(items != null && items.isArray && items.size() == owners.size)
         return buildSet {
             owners.forEachIndexed { index, owner ->
                 val item = items.get(index)
-                check(item.isObject && item.size() == ITEM_FIELDS)
+                check(item.isObject)
                 val authorId = item.get("authorId")
                 val following = item.get("following")
                 val blocked = item.get("blocked")
@@ -195,7 +197,6 @@ class SocialViewerRelations(
     companion object {
         const val LOOKUP_PATH = "/api/v1/internal/relationships/lookup"
         const val MAX_LOOKUP_IDS = 100
-        private const val ITEM_FIELDS = 3
 
         private fun defaultClient(timeout: Duration): HttpClient =
             HttpClient
@@ -334,7 +335,8 @@ private fun send(
     try {
         return future.get(remaining(deadline), TimeUnit.NANOSECONDS)
     } catch (failure: ExecutionException) {
-        throw failure.cause as? Exception ?: failure
+        // An Error or a missing cause is still a failed lookup, never a 500.
+        throw failure.cause as? Exception ?: IOException("lookup failed", failure)
     } finally {
         future.cancel(true)
     }

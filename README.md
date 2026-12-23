@@ -121,12 +121,16 @@ DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/intern
   비팔로워와 같은 응답을 돌려주므로 차단 여부와 방향이 드러나지 않는다.
 - 본인 조회와 `FOLLOWERS` 항목이 없는 프로필은 social을 호출하지 않는다.
 - fail-closed: 타임아웃, 연결 실패, 토큰 발급 실패, 200 외 상태(401·403·429·5xx), JSON이 아닌 응답,
-  응답 크기 상한(64 KiB) 초과, 요청과 다른 항목 목록(누락·초과·순서 위반·필드 추가)은 모두 확인 실패로 보고
-  `FOLLOWERS` 항목을 숨긴다. `PUBLIC` 항목은 그대로 보인다. 전체 호출(토큰 발급 포함)은 설정한 시간 안에 끝난다.
+  응답 크기 상한(64 KiB) 초과, 요청과 다른 항목 목록(누락·초과·순서 위반), 필수 필드 누락·타입 오류, 그 밖의
+  예상하지 못한 예외는 모두 확인 실패로 보고 `FOLLOWERS` 항목을 숨긴다(500으로 새지 않는다). `PUBLIC` 항목은
+  그대로 보인다. 전체 호출(토큰 발급 포함)은 설정한 시간 안에 끝난다.
+- 전방 호환: social 응답의 최상위나 항목에 모르는 필드가 추가돼도 무시한다. 항목 수·순서·`authorId`는
+  요청과 정확히 일치해야 한다.
 - 검색: 닉네임이 `FOLLOWERS`인 후보는 배치마다 한 번 일괄 확인한 뒤 팔로워가 아니면 결과에서 뺀다.
   페이지는 `limit`개를 넘지 않고 커서는 마지막으로 돌려준(또는 확인한) 행을 가리키므로 행을 건너뛰거나
   반복하지 않는다. 숨은 후보가 길게 이어지면 한 요청이 최대 5배치까지만 읽고 `limit`보다 짧은 페이지와
   `hasNext=true`를 돌려준다. 한 요청 안에서 social 호출이 실패하면 이후 배치는 호출하지 않는다.
+  이때 커서는 열람자에게 숨겨진 행을 가리킬 수 있으므로 모든 검색 커서는 암호화한다([검색 커서](#검색-커서)).
 - 설정이 비어 있으면(`USER_SOCIAL_BASE_URL`, `USER_SOCIAL_TOKEN_URL`, `USER_SOCIAL_CLIENT_KEY`) 기동 시
   경고를 남기고 모든 `FOLLOWERS` 항목을 숨긴다.
 
@@ -138,6 +142,36 @@ DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/intern
 | `USER_SOCIAL_CLIENT_KEY` | `svc-user`의 RSA 개인 JWK(`kid` 필수). 비밀 관리 시스템에서 주입하며 외부로 보내지 않는다 |
 | `USER_SOCIAL_RELATION_TIMEOUT` | 호출 한 번의 전체 시간 상한. 기본 `PT0.5S` |
 | `USER_SOCIAL_RELATION_MAX_CONCURRENT` | 동시 호출 상한. 기본 32 |
+
+알려진 한계(정보량이 작아 허용한다):
+
+- 비팔로워가 `limit=1`로 검색해 `items=[]`이면서 `hasNext=true`를 받으면, 그 접두어에 숨겨진 후보가 한 요청의
+  스캔 한도(5배치) 이상 이어진다는 사실은 알 수 있다. 누가 숨겨졌는지는 알 수 없다.
+- social은 `FOLLOWERS` 항목이 있는 후보에만 호출하므로, 응답 시간 차이로 숨은 후보가 `PRIVATE`인지
+  `FOLLOWERS`인지(또는 숨은 `FOLLOWERS` 후보가 있는지) 대략 추정할 수 있다.
+
+### 검색 커서
+
+`nextCursor`는 불투명한 값이다. `base64url(버전 ‖ nonce ‖ AES-256-GCM(rank ‖ userId))` 형식이며 열람자 ID와
+검색어를 연관 데이터로 묶는다. 그래서 커서를 디코딩해도 숨겨진 사용자의 ID나 닉네임을 알 수 없고, 다른
+열람자나 다른 검색어로 재사용하거나 위조·변조한 커서는 `400 PAGINATION_CURSOR_INVALID`
+(`#/query/cursor`)로 거부한다. 이전 평문 커서도 같은 오류로 거부한다.
+
+AES 키는 `USER_PROFILE_SEARCH_CURSOR_SECRET`(32자 이상)에서 HMAC-SHA256으로 유도한다.
+**비밀값이 없거나 짧으면 서비스가 기동하지 않는다**(fail-fast). 비밀값은 비밀 관리 시스템에서 주입하며
+저장소에 넣지 않는다. 테스트는 JVM마다 `${random.value}`로 새 값을 만든다
+(`src/test/resources/config/application.yml`). 로컬에서는 임의 값을 만들어 쓴다.
+
+```bash
+export USER_PROFILE_SEARCH_CURSOR_SECRET="$(openssl rand -base64 48)"
+```
+
+여러 인스턴스는 같은 비밀값을 공유해야 한다. 비밀값을 바꾸면 이미 발급한 커서는 400이 되므로 클라이언트는
+첫 페이지부터 다시 검색해야 한다.
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `USER_PROFILE_SEARCH_CURSOR_SECRET` | 검색 커서 암호화 비밀값(32자 이상, 필수) |
 
 ## 닉네임 검색
 
@@ -208,6 +242,7 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
 | `PROFILE_IMAGES_ACCESS_KEY` | 전용 서비스 계정의 접근 키. 비밀 관리 시스템에서 주입한다. |
 | `PROFILE_IMAGES_SECRET_KEY` | 전용 서비스 계정의 비밀 키. 비밀 관리 시스템에서 주입한다. |
 | `PROFILE_IMAGES_PRESIGN_TTL` | GET 서명 URL 수명. 형식 예시는 `1m`. 기술 범위는 1초~7일 |
+| `USER_PROFILE_SEARCH_CURSOR_SECRET` | 검색 커서 암호화 비밀값(32자 이상). 없으면 기동 실패. [검색 커서](#검색-커서) 참고 |
 
 ## 로컬과 CI
 

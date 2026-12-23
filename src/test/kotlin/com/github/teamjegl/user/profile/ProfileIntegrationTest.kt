@@ -674,32 +674,30 @@ class ProfileIntegrationTest {
     }
 
     private fun verifyInvalidSearchCursors(cursor: String) {
-        val decoded =
-            Base64
-                .getUrlDecoder()
-                .decode(cursor)
-                .decodeToString()
-                .split(':')
-
         fun encode(value: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(value.encodeToByteArray())
 
-        val queryText = decoded[0]
+        val queryText = "Page_테스트"
+        val middle = cursor.length / 2
+        val tampered = cursor.replaceRange(middle, middle + 1, if (cursor[middle] == 'A') "B" else "A")
+        stubToken("page-other", "01a22161-fe80-7000-8000-00000000e2f0", "user.profile.public:read")
         val invalidRequests =
             listOf(
                 queryText to "",
                 queryText to "A".repeat(512),
                 queryText to "A".repeat(513),
                 queryText to "$cursor!",
-                queryText to encode("$queryText:0"),
-                queryText to encode("$queryText:2:${decoded[2]}"),
-                queryText to encode("$queryText:0:invalid"),
-                queryText to encode("$queryText:0:00000000-0000-4000-8000-000000000000"),
+                queryText to tampered,
+                queryText to "A".repeat(cursor.length),
+                // The former plaintext format is no longer accepted.
+                queryText to encode("$queryText:0:01a22161-fe80-7000-8000-00000000e301"),
                 "Page_다른검색" to cursor,
-            )
-        for ((query, invalidCursor) in invalidRequests) {
+            ).map { (query, invalidCursor) -> Triple("page-viewer", query, invalidCursor) } +
+                // Another viewer cannot reuse the cursor.
+                Triple("page-other", queryText, cursor)
+        for ((token, query, invalidCursor) in invalidRequests) {
             mvc
                 .get(PROFILE_COLLECTION) {
-                    header(HttpHeaders.AUTHORIZATION, "Bearer page-viewer")
+                    header(HttpHeaders.AUTHORIZATION, "Bearer $token")
                     param("query", query)
                     param("limit", "1")
                     param("cursor", invalidCursor)

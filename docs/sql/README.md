@@ -9,10 +9,12 @@ psql -X -h "${TEMP_SOCKET:?}" -d "${TEMP_DB:?}" -f docs/sql/profile-search.sql
 
 V1~V10과 합성 프로필 20만 건을 별도 스키마에 만들고 마지막에 롤백한다.
 ProfileSearch.kt의 첫 페이지 SQL을 변경하면 PREPARE도 함께 확인한다.
-custom, generic 순으로 각각 희소한 `user_12345`(7건), 흔한 `user_`(14만 건)를 실행한다.
+#12 이전의 LIKE 단독 형태(`legacy_page`)와 현재 범위 형태(`search_page`)를 차례로 실행한다.
+각각 custom, generic 순으로 희소한 `user_12345`(7건), 흔한 `user_`(14만 건)를 실행한다.
+현재 형태의 7번째 인자는 `prefixUpperBound`(마지막 코드포인트 + 1) 값이다.
 스캔 노드의 Index Cond와 Buffers(shared hit + read)를 비교한다. 상위 노드와 중복 합산하지 않는다.
 
-이어서 auto에서 각 호출열마다 새로 PREPARE한다. S는 희소, B는 광범위 검색이다.
+이어서 현재 형태를 auto에서 각 호출열마다 새로 PREPARE한다. S는 희소, B는 광범위 검색이다.
 같은 5:5에서 첫 5회가 S 또는 B인 경우와 교대 호출을 비교하고 8:2, 2:8, 0:10도 확인한다.
 10회 호출 후와 11번째 희소 조회(EXPLAIN ANALYZE) 후의 custom_plans, generic_plans 중
 증가한 값이 해당 조회의 계획이다. 마지막에 `rolled_back`이 `t`인지 확인한다.

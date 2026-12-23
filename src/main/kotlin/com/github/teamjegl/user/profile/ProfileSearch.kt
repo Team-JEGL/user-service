@@ -7,6 +7,44 @@ import org.springframework.transaction.annotation.Transactional
 import java.util.Base64
 import java.util.UUID
 
+/**
+ * First-page and cursor SQL for nickname prefix search.
+ *
+ * A prepared statement can switch to a generic plan, where `like :prefix` is not an index condition because
+ * the pattern is unknown at planning time. The byte-wise range `~>=~ :query and ~<~ :upper` matches the
+ * `varchar_pattern_ops` operator class of `profile_searchable_nickname_idx`, so it stays an Index Cond in
+ * both custom and generic plans. In a UTF-8 database the range selects exactly the nicknames starting with
+ * the query; `like` remains as a filter so the result set is never wider than the previous form.
+ */
+internal val SEARCH_SQL =
+    """
+    select * from (
+        select profile.*, case when nickname = :query then 0 else 1 end as match_rank
+        from profile
+        where searchable and (nickname_visibility = 'PUBLIC' or user_id = :viewer)
+            and nickname ~>=~ :query and nickname ~<~ :upper
+            and nickname like :prefix escape '!'
+    ) matches
+    where (match_rank, user_id) > (:rank, :id)
+    order by match_rank, user_id limit :size
+    """.trimIndent()
+
+/**
+ * Smallest string greater, in UTF-8 byte order, than every string starting with [prefix].
+ *
+ * UTF-8 byte order equals code point order, so incrementing the last code point (skipping surrogates and
+ * dropping trailing U+10FFFF) yields the exclusive upper bound. Returns null when no such bound exists.
+ */
+internal fun prefixUpperBound(prefix: String): String? {
+    val codePoints = prefix.codePoints().toArray()
+    var end = codePoints.size
+    while (end > 0 && codePoints[end - 1] == Character.MAX_CODE_POINT) end--
+    if (end == 0) return null
+    val next = codePoints[end - 1] + 1
+    codePoints[end - 1] = if (next == Character.MIN_SURROGATE.code) Character.MAX_SURROGATE.code + 1 else next
+    return String(codePoints, 0, end)
+}
+
 @Service
 class ProfileSearch(
     private val jdbc: JdbcClient,
@@ -25,19 +63,10 @@ class ProfileSearch(
         val position = cursor?.let { decode(it, query) }
         val matches =
             jdbc
-                .sql(
-                    """
-                    select * from (
-                        select profile.*, case when nickname = :query then 0 else 1 end as match_rank
-                        from profile
-                        where searchable and (nickname_visibility = 'PUBLIC' or user_id = :viewer)
-                            and nickname like :prefix escape '!'
-                    ) matches
-                    where (match_rank, user_id) > (:rank, :id)
-                    order by match_rank, user_id limit :size
-                    """.trimIndent(),
-                ).param("viewer", viewer)
+                .sql(SEARCH_SQL)
+                .param("viewer", viewer)
                 .param("query", query)
+                .param("upper", prefixUpperBound(query) ?: invalid("#/query/query"))
                 .param("prefix", query.replace("_", "!_") + "%")
                 .param("rank", position?.rank ?: -1)
                 .param("id", position?.userId ?: UUID(0, 0))

@@ -27,8 +27,8 @@ class ProfileImagesFollowersTest {
     private val storage = mock(ProfileImageStorage::class.java)
     private val followers = mutableSetOf<UUID>()
     private val images =
-        ProfileImages(profiles, storage) { userId, viewerId ->
-            userId == owner && viewerId in followers
+        ProfileImages(profiles, storage) { viewerId, ownerIds ->
+            ownerIds.filter { it == owner && viewerId in followers }.toSet()
         }
 
     init {

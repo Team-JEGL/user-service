@@ -32,8 +32,8 @@ Flyway는 기본적으로 한 파일을 한 트랜잭션으로 실행하므로, 
      `create index concurrently`가 의도치 않게 5초 만에 실패할 수 있다.
    - 트랜잭션 밖에서 실행되는 파일(`executeInTransaction=false`)에서는 `set local`이 경고만 내고
      효과가 없다. 이런 파일에서 `set lock_timeout`을 쓰면 값이 같은 실행의 다음 파일로 이어진다.
-     필요하면 파일 끝에 `reset lock_timeout;`을 둔다. 문장이 실패하면 실행이 거기서 멈추므로
-     값이 다음 파일로 넘어가지 않는다.
+     그래서 이런 파일에서 `set lock_timeout`을 썼다면 항상 파일 끝에 `reset lock_timeout;`을 둔다.
+     문장이 실패하면 실행이 거기서 멈추므로 값이 다음 파일로 넘어가지 않는다.
 2. 제약은 `NOT VALID`로 추가하고 검증은 별도 마이그레이션에서 한다.
    - `alter table t add constraint c check (...) not valid;` 와 외래 키의 `not valid`는 짧은
      잠금만 잡고 기존 행을 검사하지 않는다. 새로 쓰는 행에는 바로 적용된다.
@@ -49,12 +49,12 @@ Flyway는 기본적으로 한 파일을 한 트랜잭션으로 실행하므로, 
      필요하다. 아직 `application.yml`에는 넣지 않았다. 첫 `CONCURRENTLY` 마이그레이션을 추가하는 PR에서
      함께 넣는다.
      - 이유: Flyway 12.11은 PostgreSQL에서 기본으로(`transactional-lock: true`) 별도 연결에 트랜잭션을
-       열고 그 안에서 advisory lock(`pg_advisory_xact_lock`)을 잡는다. 이 트랜잭션은 마이그레이션이 끝날
+       열고 그 안에서 advisory lock(`pg_try_advisory_xact_lock`을 재시도)을 잡는다. 이 트랜잭션은 마이그레이션이 끝날
        때까지 열려 있다. `create index concurrently`는 먼저 시작한 트랜잭션이 모두 끝나기를
        기다리므로(`Lock:virtualxid`) Flyway의 잠금 트랜잭션을 기다린다. Flyway는 인덱스 생성이 끝나야
        잠금을 놓으므로 둘이 서로를 기다리고 마이그레이션이 멈춘다. `lock_timeout`이 걸려 있으면 멈추는
        대신 `canceling statement due to lock timeout`으로 실패하고 `INVALID` 인덱스가 남는다.
-     - 영향: `false`이면 Flyway가 트랜잭션 대신 세션 advisory lock(`pg_advisory_lock`)을 쓴다. 이 잠금은
+     - 영향: `false`이면 Flyway가 트랜잭션 대신 세션 advisory lock(`pg_try_advisory_lock`을 재시도)을 쓴다. 이 잠금은
        Flyway가 풀거나 연결이 끊기면 풀린다. 그래서 동시에 뜬 여러 인스턴스가 마이그레이션을 한 번만
        실행하는 동작은 그대로다. 다만 PgBouncer의 transaction pooling처럼 세션을 다른 클라이언트와
        나누는 연결에서는 세션 잠금을 믿을 수 없다. 마이그레이션은 DB에 직접 연결해 실행한다.

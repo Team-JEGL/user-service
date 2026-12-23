@@ -31,6 +31,21 @@ storage:
     formats: JPEG,PNG,WEBP
     presign-ttl: ${PROFILE_IMAGES_PRESIGN_TTL}
 user:
+  profile:
+    search:
+      # Required, at least 32 characters, from a secret store. Startup fails without it (opaque search cursors).
+      cursor-secret: ${USER_PROFILE_SEARCH_CURSOR_SECRET:}
+  # social-service internal relationship lookup for FOLLOWERS visibility (D-V41-91, Issue #8).
+  # Unset base-url, token-url or client-key keeps FOLLOWERS fields hidden from everyone but the owner (fail-closed).
+  social:
+    relation:
+      base-url: ${USER_SOCIAL_BASE_URL:}
+      token-url: ${USER_SOCIAL_TOKEN_URL:}
+      client-id: ${USER_SOCIAL_CLIENT_ID:svc-user}
+      # Private RSA JWK for private_key_jwt. Signed locally, never sent to the token endpoint.
+      client-key: ${USER_SOCIAL_CLIENT_KEY:}
+      timeout: ${USER_SOCIAL_RELATION_TIMEOUT:PT0.5S}
+      max-concurrent: ${USER_SOCIAL_RELATION_MAX_CONCURRENT:32}
   # title.award.events consumer (D-V41-45). Off until infrastructure provisions the topic, group and DLT.
   title-award:
     consumer:

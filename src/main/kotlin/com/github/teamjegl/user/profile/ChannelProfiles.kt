@@ -171,7 +171,7 @@ class ChannelProfiles internal constructor(
         requireCeilingForViewer(userId, viewerId, decision.visibilityCeiling)
         val profile = requireProfileForRead(userId, aiOnly = false)
         val record = store.loadRecord(userId, channelId, "")
-        val follower = userId != viewerId && viewerRelation.isFollower(userId, viewerId)
+        val follower = viewerRelation.followsForView(profile, viewerId)
         val body = record.toResolvedPublicBody(profile, viewerId, follower, decision.visibilityCeiling)
         return ResolvedChannelProfileSnapshot(
             etag = strongRepresentationEtag(json, body),
@@ -231,7 +231,8 @@ class ChannelProfiles internal constructor(
         val profile = requireProfileForRead(userId, aiOnly = false)
         val record = store.loadRecord(userId, channelId, "")
         val owner = userId == viewerId
-        val follower = !owner && viewerRelation.isFollower(userId, viewerId)
+        val follower =
+            !owner && profile.visibility.image == Visibility.FOLLOWERS && viewerRelation.isFollower(userId, viewerId)
         val imageAllowed = owner || profile.visibility.image.visibleTo(owner = false, follower = follower)
         val imageId = record.resolveImageId(profile)
         if (!imageAllowed || imageId == null) {

@@ -1,5 +1,8 @@
 package com.github.teamjegl.user.profile
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.nimbusds.jwt.SignedJWT
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
@@ -7,6 +10,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
+import org.slf4j.LoggerFactory
 import java.net.Authenticator
 import java.net.CookieHandler
 import java.net.ProxySelector
@@ -197,13 +201,38 @@ class SocialViewerRelationsTest {
     }
 
     @Test
-    fun `missing configuration falls back to the fail-closed port`() {
-        val port =
-            SocialRelationConfiguration().profileViewerRelationPort(social.settings().copy(baseUrl = ""))
+    fun `missing configuration falls back to the fail-closed port and warns that block hiding is disabled`() {
+        val logger = LoggerFactory.getLogger(SocialRelationConfiguration::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            val port =
+                SocialRelationConfiguration().profileViewerRelationPort(social.settings().copy(baseUrl = ""))
 
-        assertThat(port).isInstanceOf(FailClosedProfileViewerRelationPort::class.java)
-        assertThat(port.relation(viewer, followed)).isEqualTo(ViewerRelation.UNKNOWN)
-        assertThat(port.isFollower(followed, viewer)).isFalse()
+            assertThat(port).isInstanceOf(FailClosedProfileViewerRelationPort::class.java)
+            assertThat(port.relation(viewer, followed)).isEqualTo(ViewerRelation.UNKNOWN)
+            assertThat(port.isFollower(followed, viewer)).isFalse()
+            assertThat(appender.list.map { it.formattedMessage })
+                .anyMatch { it.contains("block hiding is disabled") && it.contains("FOLLOWERS") }
+        } finally {
+            logger.detachAppender(appender)
+        }
+    }
+
+    @Test
+    fun `lookup failure warns that block hiding was skipped`() {
+        val logger = LoggerFactory.getLogger(SocialViewerRelations::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            social.mode = SocialStub.Mode.ERROR_503
+
+            assertThat(relations.relations(viewer, listOf(followed))).isEmpty()
+            assertThat(appender.list.map { it.formattedMessage })
+                .anyMatch { it.contains("block hiding skipped") && it.contains("FOLLOWERS") }
+        } finally {
+            logger.detachAppender(appender)
+        }
     }
 
     private fun followees(owners: List<UUID>): Set<UUID> =

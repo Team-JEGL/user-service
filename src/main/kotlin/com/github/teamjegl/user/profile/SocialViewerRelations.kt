@@ -70,7 +70,10 @@ class SocialRelationConfiguration {
         if (!settings.configured) {
             LoggerFactory
                 .getLogger(SocialRelationConfiguration::class.java)
-                .warn("social relation lookup is not configured; FOLLOWERS fields stay hidden from other users")
+                .warn(
+                    "social relation lookup is not configured; block hiding is disabled and FOLLOWERS fields stay " +
+                        "hidden from other users",
+                )
             return FailClosedProfileViewerRelationPort()
         }
         return SocialViewerRelations(settings, Clock.systemUTC())
@@ -217,7 +220,11 @@ class SocialViewerRelations(
         reason: String,
     ): Nothing? {
         // Messages can contain response bodies or credentials, so only the type or status is logged.
-        logger.warn("social relation lookup failed stage={} reason={}; FOLLOWERS fields hidden", stage, reason)
+        logger.warn(
+            "social relation lookup failed stage={} reason={}; block hiding skipped and FOLLOWERS fields hidden",
+            stage,
+            reason,
+        )
         return null
     }
 

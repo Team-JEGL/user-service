@@ -77,8 +77,25 @@ class ProfileViewGate(
             if (profile == null || decision == ViewerRelation.BLOCKED) profileNotFound()
             return ProfileView(profile, decision.follower)
         } finally {
-            val left = deadline - ticker()
-            if (left > 0) sleeper(left)
+            waitUntil(deadline)
+        }
+    }
+
+    private fun waitUntil(deadline: Long) {
+        if (deadline - ticker() <= 0) return
+        var interrupted = Thread.interrupted()
+        try {
+            while (true) {
+                val left = deadline - ticker()
+                if (left <= 0) return
+                try {
+                    sleeper(left)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 }

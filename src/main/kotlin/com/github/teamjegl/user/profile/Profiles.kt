@@ -69,6 +69,8 @@ data class Profile(
 internal val localePattern = Regex("[a-z]{2,3}(-[A-Z]{2})?")
 internal val timeZones = ZoneId.getAvailableZoneIds()
 
+// Reads and writes share the row loader; `find` adds the non-throwing read for ProfileViewGate (D-V41-104).
+@Suppress("TooManyFunctions")
 @Service
 class Profiles(
     private val jdbc: JdbcClient,
@@ -125,6 +127,10 @@ class Profiles(
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun get(userId: UUID): Profile = load(userId, "")
+
+    /** Like [get] but returns null for a missing user, so [ProfileViewGate] can merge it with the block check. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    fun find(userId: UUID): Profile? = find(userId, "")
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getEquipment(userId: UUID): ProfileEquipmentSnapshot = equipmentStore.loadSnapshot(userId)
@@ -204,21 +210,26 @@ class Profiles(
                 ).param("userId", userId)
                 .param("imageId", imageId)
                 .update()
-        if (updated == 0) throw ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND")
+        if (updated == 0) profileNotFound()
         outbox.updated(load(userId, ""))
     }
 
     private fun load(
         userId: UUID,
         lock: String,
-    ): Profile =
+    ): Profile = find(userId, lock) ?: profileNotFound()
+
+    private fun find(
+        userId: UUID,
+        lock: String,
+    ): Profile? =
         jdbc
             .sql("select * from profile where user_id = :id$lock")
             .param("id", userId)
             .query { row, _ -> row.toProfile() }
             .optional()
-            .orElseThrow { ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND") }
-            .copy(
+            .orElse(null)
+            ?.copy(
                 equipment = equipmentStore.load(userId),
                 badgeCount = equipmentStore.activeBadgeCount(userId),
             )

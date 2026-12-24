@@ -33,6 +33,8 @@ class SocialStub : AutoCloseable {
         HTML,
         OVERSIZED,
         TOKEN_FAILS,
+        WRONG_TYPE,
+        MISSING_FIELD,
     }
 
     data class Relation(
@@ -52,6 +54,10 @@ class SocialStub : AutoCloseable {
 
     @Volatile
     var slowMillis = 2_000L
+
+    /** 1-based ordinals of lookup calls that answer 503 regardless of [mode] (partial chunk failure). */
+    @Volatile
+    var failingCalls: Set<Int> = emptySet()
 
     data class Lookup(
         val authorization: String?,
@@ -94,6 +100,15 @@ class SocialStub : AutoCloseable {
         relations[viewer to owner] = Relation(following = false, blocked = true)
     }
 
+    /** A block by [blocker]: social reports `blocked` to both sides and never the direction (D-V41-104). */
+    fun blockBetween(
+        blocker: UUID,
+        target: UUID,
+    ) {
+        block(blocker, target)
+        block(target, blocker)
+    }
+
     fun set(
         viewer: UUID,
         owner: UUID,
@@ -107,6 +122,7 @@ class SocialStub : AutoCloseable {
         lookups.clear()
         tokenRequests.clear()
         mode = Mode.OK
+        failingCalls = emptySet()
     }
 
     private fun token(exchange: HttpExchange) {
@@ -157,11 +173,14 @@ class SocialStub : AutoCloseable {
                         relations[UUID.fromString(viewer) to UUID.fromString(author)] ?: Relation(false, false)
                     mapOf("authorId" to author, "following" to relation.following, "blocked" to relation.blocked)
                 }
-            val (status, payload) = payload(items)
+            val (status, payload) =
+                if (lookups.size in failingCalls) 503 to """{"code":"SERVICE_UNAVAILABLE"}""" else payload(items)
             respond(it, status, payload, if (mode == Mode.HTML) "text/html" else "application/json")
         }
     }
 
+    // One branch per failure shape keeps each mode readable next to its name.
+    @Suppress("CyclomaticComplexMethod")
     private fun payload(items: List<Map<String, Any>>): Pair<Int, String> {
         fun body(list: List<Map<String, Any>>) = json.writeValueAsString(mapOf("items" to list))
         return when (mode) {
@@ -206,6 +225,14 @@ class SocialStub : AutoCloseable {
                     json.writeValueAsString(
                         mapOf("items" to items.map { item -> item + ("muted" to false) }, "nextVersion" to 2),
                     )
+            }
+
+            Mode.WRONG_TYPE -> {
+                200 to body(items.map { item -> item + ("following" to item.getValue("following").toString()) })
+            }
+
+            Mode.MISSING_FIELD -> {
+                200 to body(items.map { item -> item - "blocked" })
             }
 
             Mode.OVERSIZED -> {

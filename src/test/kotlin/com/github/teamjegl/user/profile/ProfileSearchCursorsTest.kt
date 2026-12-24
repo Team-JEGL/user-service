@@ -49,7 +49,8 @@ class ProfileSearchCursorsTest {
     fun `startup fails without a cursor secret`() {
         val runner = ApplicationContextRunner().withUserConfiguration(ProfileSearchCursorConfiguration::class.java)
 
-        runner.run { assertThat(it).hasFailed() }
+        // Explicit values outrank the OS environment, so an exported USER_PROFILE_SEARCH_CURSOR_SECRET cannot leak in.
+        runner.withPropertyValues("user.profile.search.cursor-secret=").run { assertThat(it).hasFailed() }
         runner
             .withPropertyValues("user.profile.search.cursor-secret=too-short")
             .run { assertThat(it).hasFailed() }

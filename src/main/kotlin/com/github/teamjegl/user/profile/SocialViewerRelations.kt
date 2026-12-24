@@ -83,9 +83,9 @@ class SocialRelationConfiguration {
  * Every call is bounded by [SocialRelationSettings.timeout] end to end (permit, token, request and body), and the
  * response body is capped at [MAX_RESPONSE_BYTES]. Any failure — timeout, connection error, non-200 status
  * (including 401/403/429/5xx), wrong content type, oversized or malformed body, or an item list that does not match
- * the request exactly — returns null so callers hide `FOLLOWERS` fields. Unknown fields at either level are ignored,
- * so social-service may add fields without breaking the lookup. Blocks in either direction count as
- * "not a follower"; the response never tells which side blocked, and neither does this adapter.
+ * the request exactly — leaves the affected chunk UNKNOWN so callers hide `FOLLOWERS` fields. Unknown fields at either
+ * level are ignored, so social-service may add fields without breaking the lookup. A block in either direction is
+ * [ViewerRelation.BLOCKED]; the response never tells which side blocked, and neither does this adapter.
  */
 class SocialViewerRelations(
     private val settings: SocialRelationSettings,
@@ -96,39 +96,59 @@ class SocialViewerRelations(
     private val tokens = SocialServiceTokens(settings, clock, client)
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    override fun confirmedFollowees(
+    override fun relations(
         viewerId: UUID,
         ownerIds: Collection<UUID>,
-    ): Set<UUID>? {
-        val owners = ownerIds.filter { it != viewerId }.distinct()
-        return when {
-            owners.isEmpty() -> emptySet()
-            !isUuid7(viewerId) || !owners.all(::isUuid7) -> null
-            else -> guarded(viewerId, owners)
-        }
+    ): Map<UUID, ViewerRelation> {
+        // Ids outside the UUIDv7 contract are never sent; they stay UNKNOWN like any failed lookup.
+        val owners = ownerIds.filter { it != viewerId && isUuid7(it) }.distinct()
+        if (owners.isEmpty() || !isUuid7(viewerId)) return emptyMap()
+        return guarded(viewerId, owners)
     }
 
-    /** Runs the lookup under the time budget and turns every failure into null (fail-closed). */
+    /**
+     * Looks the owners up in chunks of [MAX_LOOKUP_IDS] under one time budget. The number of calls depends only on
+     * the number of owners. A failed chunk leaves its owners out of the result (UNKNOWN, fail-closed) and does not
+     * stop the remaining chunks, so a partial failure is handled per chunk.
+     */
     private fun guarded(
         viewerId: UUID,
         owners: List<UUID>,
-    ): Set<UUID>? {
+    ): Map<UUID, ViewerRelation> {
         val deadline = System.nanoTime() + settings.timeout.toNanos()
-        val progress = arrayOf("permit")
-        return try {
-            if (!permits.tryAcquire(remaining(deadline), TimeUnit.NANOSECONDS)) throw TimeoutException()
-            try {
-                buildSet {
-                    for (chunk in owners.chunked(MAX_LOOKUP_IDS)) {
-                        progress[0] = "token"
+        val acquired =
+            attempt("permit") {
+                if (!permits.tryAcquire(remaining(deadline), TimeUnit.NANOSECONDS)) throw TimeoutException()
+            } != null
+        if (!acquired) return emptyMap()
+        try {
+            return buildMap {
+                for (chunk in owners.chunked(MAX_LOOKUP_IDS)) {
+                    val progress = arrayOf("token")
+                    attempt(progress) {
                         val token = tokens.current(deadline)
                         progress[0] = "lookup"
-                        addAll(lookup(viewerId, chunk, token, deadline))
-                    }
+                        lookup(viewerId, chunk, token, deadline)
+                    }?.let(::putAll)
                 }
-            } finally {
-                permits.release()
             }
+        } finally {
+            permits.release()
+        }
+    }
+
+    private fun <T> attempt(
+        stage: String,
+        action: () -> T,
+    ): T? = attempt(arrayOf(stage), action)
+
+    /** Runs one step and turns every failure into null (fail-closed); the port must never throw. */
+    private fun <T> attempt(
+        progress: Array<String>,
+        action: () -> T,
+    ): T? =
+        try {
+            action()
         } catch (failure: InterruptedException) {
             Thread.currentThread().interrupt()
             failed(progress[0], failure.javaClass.simpleName)
@@ -147,17 +167,16 @@ class SocialViewerRelations(
         } catch (failure: IllegalStateException) {
             failed(progress[0], failure.javaClass.simpleName)
         } catch (_: Exception) {
-            // The port must never throw: anything unexpected is still "not confirmed".
+            // Anything unexpected is still "not confirmed".
             failed(progress[0], "Exception")
         }
-    }
 
     private fun lookup(
         viewerId: UUID,
         owners: List<UUID>,
         token: SocialServiceTokens.Token,
         deadline: Long,
-    ): Set<UUID> {
+    ): Map<UUID, ViewerRelation> {
         val body = mapper.writeValueAsBytes(mapOf("viewerId" to viewerId, "authorIds" to owners))
         val request =
             HttpRequest
@@ -171,7 +190,7 @@ class SocialViewerRelations(
         val items = root.get("items")
         // Unknown fields are ignored (forward compatible); the item list itself must match the request exactly.
         check(items != null && items.isArray && items.size() == owners.size)
-        return buildSet {
+        return buildMap {
             owners.forEachIndexed { index, owner ->
                 val item = items.get(index)
                 check(item.isObject)
@@ -180,7 +199,15 @@ class SocialViewerRelations(
                 val blocked = item.get("blocked")
                 check(authorId != null && authorId.isString && authorId.asString() == owner.toString())
                 check(following != null && following.isBoolean && blocked != null && blocked.isBoolean)
-                if (following.booleanValue() && !blocked.booleanValue()) add(owner)
+                // A block wins over a follow (D-V41-16); the direction is not part of the answer.
+                put(
+                    owner,
+                    when {
+                        blocked.booleanValue() -> ViewerRelation.BLOCKED
+                        following.booleanValue() -> ViewerRelation.FOLLOWING
+                        else -> ViewerRelation.NONE
+                    },
+                )
             }
         }
     }
@@ -188,7 +215,7 @@ class SocialViewerRelations(
     private fun failed(
         stage: String,
         reason: String,
-    ): Set<UUID>? {
+    ): Nothing? {
         // Messages can contain response bodies or credentials, so only the type or status is logged.
         logger.warn("social relation lookup failed stage={} reason={}; FOLLOWERS fields hidden", stage, reason)
         return null

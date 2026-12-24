@@ -445,9 +445,12 @@ class ProfileIntegrationTest {
         assertThat(social.lookups.map { it.viewerId }.toSet()).containsExactly(follower.toString())
         assertThat(social.lookups.map { it.authorization }).allMatch { it!!.startsWith("Bearer token-") }
 
-        // A stranger and a blocked user get the same answer: no FOLLOWERS field, no search hit, no block signal.
-        val hidden = listOf("fw-stranger", "fw-blocked").map { verifyFollowersHidden(path, it) }
-        assertThat(hidden[0]).isEqualTo(hidden[1])
+        verifyFollowersHidden(path, "fw-stranger")
+        // A blocked user gets the missing-user answer instead (D-V41-104).
+        mvc.get(path) { header(HttpHeaders.AUTHORIZATION, "Bearer fw-blocked") }.andExpect {
+            status { isNotFound() }
+            jsonPath("$.code") { value("USER_PROFILE_NOT_FOUND") }
+        }
 
         for (mode in listOf(SocialStub.Mode.ERROR_503, SocialStub.Mode.FORBIDDEN, SocialStub.Mode.SLOW)) {
             social.mode = mode
@@ -458,6 +461,109 @@ class ProfileIntegrationTest {
         }
         social.mode = SocialStub.Mode.OK
         verifyFollowersVisible(path, "fw-follower")
+    }
+
+    @Test
+    fun `a block in either direction answers exactly like a missing user for lookup, image and search`() {
+        val blocker = UUID.fromString("01a22161-fe80-7000-8000-00000000e501")
+        val target = UUID.fromString("01a22161-fe80-7000-8000-00000000e502")
+        val stranger = UUID.fromString("01a22161-fe80-7000-8000-00000000e503")
+        val missing = UUID.fromString("01a22161-fe80-7000-8000-00000000e5ff")
+        social.reset()
+        for (user in listOf(blocker, target)) {
+            profiles.create(UUID.randomUUID(), user)
+            profiles.setImage(user, newProfileId())
+        }
+        profiles.patch(blocker, null, json.readTree("""{"nickname":"Bk_blocker"}"""))
+        profiles.patch(target, null, json.readTree("""{"nickname":"Bk_target"}"""))
+        social.blockBetween(blocker, target)
+        val scope = "user.profile.public:read user.profile:read"
+        mapOf("bk-blocker" to blocker, "bk-target" to target, "bk-stranger" to stranger)
+            .forEach { (token, subject) -> stubToken(token, subject.toString(), scope) }
+
+        // Both sides of the block, for both resources, match a missing user except for traceId and instance.
+        for ((token, other) in listOf("bk-blocker" to target, "bk-target" to blocker)) {
+            for (suffix in listOf("", "/image")) {
+                val absent = exchange(token, "$PROFILE_COLLECTION/$missing$suffix")
+                val blocked = exchange(token, "$PROFILE_COLLECTION/$other$suffix")
+                assertThat(blocked).describedAs("%s %s", token, suffix).isEqualTo(absent)
+                assertThat(absent.status).isEqualTo(404)
+                assertThat(absent.body).containsEntry("code", "USER_PROFILE_NOT_FOUND")
+                assertThat(absent.headers).containsEntry(HttpHeaders.CACHE_CONTROL, listOf("no-store"))
+            }
+            val hit = exchange(token, PROFILE_COLLECTION, "Bk_")
+            assertThat(hit.body["items"] as List<*>).hasSize(1)
+            assertThat(hit.headers).containsEntry(HttpHeaders.CACHE_CONTROL, listOf("no-store"))
+            assertThat(exchange(token, PROFILE_COLLECTION, "Bk_${if (other == target) "t" else "b"}"))
+                .isEqualTo(exchange(token, PROFILE_COLLECTION, "Bk_none"))
+        }
+        // The block changes nothing for the owner or for third parties.
+        for (user in listOf(blocker, target)) {
+            assertThat(exchange("bk-stranger", "$PROFILE_COLLECTION/$user").status).isEqualTo(200)
+        }
+        assertThat(exchange("bk-blocker", "$PROFILE_COLLECTION/$blocker").status).isEqualTo(200)
+        assertThat(exchange("bk-stranger", PROFILE_COLLECTION, "Bk_").body["items"] as List<*>).hasSize(2)
+        assertThat(social.lookups.map { it.viewerId }).doesNotContain(missing.toString())
+        assertThat(social.lookups.flatMap { it.authorIds }).doesNotContain(missing.toString())
+    }
+
+    @Test
+    fun `a social outage keeps PUBLIC profiles visible to blocked users and hides FOLLOWERS fields`() {
+        val owner = UUID.fromString("01a22161-fe80-7000-8000-00000000e601")
+        val viewer = UUID.fromString("01a22161-fe80-7000-8000-00000000e602")
+        social.reset()
+        profiles.create(UUID.randomUUID(), owner)
+        profiles.patch(owner, null, json.readTree("""{"nickname":"Out_owner","bio":"for followers"}"""))
+        profiles.patchPrivacy(owner, null, json.readTree("""{"fields":{"bio":"FOLLOWERS"}}"""))
+        social.follow(viewer, owner)
+        stubToken("out-viewer", viewer.toString(), "user.profile.public:read user.profile:read")
+        val path = "$PROFILE_COLLECTION/$owner"
+        assertThat(exchange("out-viewer", path).body).containsEntry("bio", "for followers")
+
+        social.blockBetween(owner, viewer)
+        social.mode = SocialStub.Mode.ERROR_503
+        // Known limit (D-V41-104): during an outage the block is unknown, so PUBLIC fields stay visible.
+        val outage = exchange("out-viewer", path)
+        assertThat(outage.status).isEqualTo(200)
+        assertThat(outage.body).containsEntry("nickname", "Out_owner").doesNotContainKey("bio")
+        assertThat(exchange("out-viewer", PROFILE_COLLECTION, "Out_").body["items"] as List<*>).hasSize(1)
+
+        social.mode = SocialStub.Mode.OK
+        assertThat(exchange("out-viewer", path).status).isEqualTo(404)
+    }
+
+    /** Status, headers and body of one GET, without the per-request `traceId` and `instance` values. */
+    private data class Exchange(
+        val status: Int,
+        val headers: Map<String, List<String>>,
+        val body: Map<String, Any?>,
+    )
+
+    private fun exchange(
+        token: String,
+        path: String,
+        query: String? = null,
+    ): Exchange {
+        val response =
+            mvc
+                .get(path) {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                    query?.let { param("query", it) }
+                }.andReturn()
+                .response
+        val body =
+            if (response.contentType?.contains("json") == true) {
+                @Suppress("UNCHECKED_CAST")
+                val problem = json.readValue(response.contentAsByteArray, Map::class.java) as Map<String, Any?>
+                problem - "traceId" - "instance"
+            } else {
+                mapOf("bytes" to response.contentAsByteArray.size)
+            }
+        return Exchange(
+            response.status,
+            response.headerNames.associateWith { response.getHeaders(it) },
+            body,
+        )
     }
 
     private fun verifyFollowersVisible(
@@ -650,9 +756,11 @@ class ProfileIntegrationTest {
             )
         }
         stubToken("page-viewer", viewer, "user.profile.public:read")
-        val order = listOf("${prefix}1", "${prefix}2", "${prefix}0")
+        // Scan order: exact matches 1, 2, 5 (FOLLOWERS, hidden from this non-follower), then the prefix match 0.
+        // Each request scans one candidate, so the hidden row costs a short (empty) page with hasNext=true.
+        val pages = listOf(listOf("${prefix}1"), listOf("${prefix}2"), emptyList(), listOf("${prefix}0"))
         var cursor: String? = null
-        order.forEachIndexed { index, expected ->
+        pages.forEachIndexed { index, expected ->
             val page =
                 mvc
                     .get(PROFILE_COLLECTION) {
@@ -662,11 +770,12 @@ class ProfileIntegrationTest {
                         cursor?.let { param("cursor", it) }
                     }.andExpect {
                         status { isOk() }
-                        jsonPath("$.items.length()") { value(1) }
-                        jsonPath("$.items[0].userId") { value(expected) }
-                        jsonPath("$.hasNext") { value(index < order.lastIndex) }
+                        header { string(HttpHeaders.CACHE_CONTROL, "no-store") }
+                        jsonPath("$.hasNext") { value(index < pages.lastIndex) }
                     }.andReturn()
-            val next = json.readTree(page.response.contentAsByteArray).get("nextCursor")
+            val body = json.readTree(page.response.contentAsByteArray)
+            assertThat(body.get("items").toList().map { it.get("userId").asString() }).isEqualTo(expected)
+            val next = body.get("nextCursor")
             cursor = next.takeUnless { it.isNull }?.asString()
             if (index == 0) verifyInvalidSearchCursors(requireNotNull(cursor))
         }

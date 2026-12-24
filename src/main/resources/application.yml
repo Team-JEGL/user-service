@@ -35,6 +35,10 @@ user:
     search:
       # Required, at least 32 characters, from a secret store. Startup fails without it (opaque search cursors).
       cursor-secret: ${USER_PROFILE_SEARCH_CURSOR_SECRET:}
+    view:
+      # Total response time budget D for another user's profile or image (D-V41-104). Must be at least
+      # user.social.relation.timeout; a missing user and a block both answer no earlier than D.
+      response-budget: ${USER_PROFILE_VIEW_RESPONSE_BUDGET:PT0.6S}
   # social-service internal relationship lookup for FOLLOWERS visibility (D-V41-91, Issue #8).
   # Unset base-url, token-url or client-key keeps FOLLOWERS fields hidden from everyone but the owner (fail-closed).
   social:

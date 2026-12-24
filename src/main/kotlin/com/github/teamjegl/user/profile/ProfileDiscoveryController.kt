@@ -26,7 +26,7 @@ class ProfileDiscoveryController(
     private val profiles: Profiles,
     private val search: ProfileSearch,
     private val searchRateLimit: ProfileSearchRateLimit,
-    private val viewerRelation: ProfileViewerRelationPort,
+    private val gate: ProfileViewGate,
 ) {
     @GetMapping(PUBLIC_PROFILE)
     fun profile(
@@ -36,8 +36,7 @@ class ProfileDiscoveryController(
         if (!uuid7.matches(userId)) invalid()
         val ownerId = UUID.fromString(userId)
         val viewerId = UUID.fromString(jwt.subject)
-        val profile = profiles.get(ownerId)
-        val follower = viewerRelation.followsForView(profile, viewerId)
+        val (profile, follower) = gate.view(ownerId, viewerId)
         return ResponseEntity
             .ok()
             .cacheControl(CacheControl.noStore())

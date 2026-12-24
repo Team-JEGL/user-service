@@ -17,6 +17,7 @@ import org.mockito.Mockito.`when`
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.http.HttpStatus
 import software.amazon.awssdk.core.exception.SdkClientException
+import java.time.Duration
 import java.util.UUID
 
 class ProfileImagesTest {
@@ -24,6 +25,8 @@ class ProfileImagesTest {
     private val storage = mock(ProfileImageStorage::class.java)
     private val user = UUID.fromString("01a22161-fe80-7000-8000-00000000a031")
     private val image = jpegFixture()
+
+    private fun gate() = ProfileViewGate(profiles, FailClosedProfileViewerRelationPort(), Duration.ZERO)
 
     @Test
     fun `failed upload never updates the database pointer`() {
@@ -42,7 +45,8 @@ class ProfileImagesTest {
                 }
             }
 
-        val error = assertThrows<ProfileProblem> { ProfileImages(profiles, failingStorage).replace(user, image) }
+        val images = ProfileImages(profiles, failingStorage, gate())
+        val error = assertThrows<ProfileProblem> { images.replace(user, image) }
         assertThat(error.status).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
         verify(profiles).get(user)
         verifyNoMoreInteractions(profiles, storage)
@@ -66,7 +70,8 @@ class ProfileImagesTest {
                 }
             }
 
-        val error = assertThrows<ProfileProblem> { ProfileImages(profiles, recordingStorage).replace(user, image) }
+        val images = ProfileImages(profiles, recordingStorage, gate())
+        val error = assertThrows<ProfileProblem> { images.replace(user, image) }
         assertThat(error.status).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
         assertThat(uploaded).isNotNull()
         verifyNoMoreInteractions(storage)

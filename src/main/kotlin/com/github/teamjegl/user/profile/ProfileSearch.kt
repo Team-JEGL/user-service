@@ -16,8 +16,8 @@ import java.util.UUID
  * both custom and generic plans. In a UTF-8 database the range selects exactly the nicknames starting with
  * the query; `like` remains as a filter so the result set is never wider than the previous form.
  *
- * `FOLLOWERS` nicknames are candidates only: [ProfileSearch] drops each one the viewer is not confirmed to follow
- * before it reaches the page, so a hidden nickname never appears in results (Issue #8).
+ * `FOLLOWERS` nicknames are candidates only: [ProfileSearch] drops each one the viewer is not confirmed to follow, and
+ * every candidate blocked in either direction, before it reaches the page (Issue #8, D-V41-104).
  */
 internal val SEARCH_SQL =
     """
@@ -55,7 +55,19 @@ class ProfileSearch(
     private val viewerRelation: ProfileViewerRelationPort,
     private val cursors: ProfileSearchCursors,
 ) {
-    /** Nickname prefix search; `FOLLOWERS` nicknames appear only to confirmed followers (see [Scan]). */
+    /**
+     * Nickname prefix search with a fixed scan window (D-V41-104).
+     *
+     * One request scans exactly the next `limit` candidates (fewer at the end of the range) and reads one extra row
+     * only to learn whether a next page exists; that row is neither checked nor returned. Every scanned candidate
+     * other than the viewer goes to one social lookup (chunked by the adapter), so how much is scanned and how many
+     * calls are made depend only on `limit` and the candidates, never on hide or block results. Hidden candidates —
+     * blocked in either direction, or a `FOLLOWERS` nickname the viewer is not confirmed to follow — are dropped, so
+     * a page may be short or empty while `hasNext` is true. When a chunk's lookup fails its candidates keep `PUBLIC`
+     * fields only and `FOLLOWERS` nicknames are dropped, the same as a full outage. The cursor points at the last
+     * scanned candidate, which may be hidden from the viewer; that is why every cursor is encrypted and bound to the
+     * viewer and query by [ProfileSearchCursors].
+     */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun search(
         viewer: UUID,
@@ -66,74 +78,33 @@ class ProfileSearch(
         if (!nicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
         val upper = prefixUpperBound(query) ?: invalid("#/query/query")
-        val scan = Scan(viewer, query, upper, limit, cursor?.let { decode(viewer, query, it) })
-        scan.run()
-        val page = scan.visible.take(limit)
-        val equipmentByUser = equipmentStore.loadByUserIds(page.map { it.match.profile.userId })
+        val rows = scan(viewer, query, upper, cursor?.let { decode(viewer, query, it) }, limit + 1)
+        val hasNext = rows.size > limit
+        val scanned = rows.take(limit)
+        val others = scanned.map { it.profile.userId }.filter { it != viewer }
+        val relations = if (others.isEmpty()) emptyMap() else viewerRelation.relations(viewer, others)
+        val visible =
+            scanned.mapNotNull { match ->
+                val owner = match.profile.userId == viewer
+                val relation =
+                    if (owner) ViewerRelation.NONE else relations[match.profile.userId] ?: ViewerRelation.UNKNOWN
+                Visible(match, relation.follower).takeIf {
+                    relation != ViewerRelation.BLOCKED &&
+                        match.profile.visibility.nickname
+                            .visibleTo(owner, it.follower)
+                }
+            }
+        val equipmentByUser = equipmentStore.loadByUserIds(visible.map { it.match.profile.userId })
         return ProfileSearchPage(
-            page.map { (match, follower) ->
+            visible.map { (match, follower) ->
                 val equipment = equipmentByUser[match.profile.userId] ?: ProfileEquipment()
                 match.profile.copy(equipment = equipment).publicView(viewer, follower)
             },
-            scan.resumeAt()?.let { cursors.encode(viewer, query, it) },
-            scan.hasNext,
+            scanned.lastOrNull()?.takeIf { hasNext }?.let {
+                cursors.encode(viewer, query, Position(it.rank, it.profile.userId))
+            },
+            hasNext,
         )
-    }
-
-    /**
-     * Collects up to `limit + 1` visible rows from scan batches of `limit + 1` rows.
-     *
-     * Candidates whose nickname is `FOLLOWERS` are checked in one social lookup per batch and dropped unless the
-     * viewer is a confirmed follower; when social-service cannot answer, all of them are dropped (fail-closed) and
-     * later batches skip the call. A page never holds more than `limit` items and the cursor always points at the
-     * last row the client may resume after, so no visible row is skipped or repeated. Scanning stops after
-     * [MAX_SCAN_BATCHES] batches; if that happens before the page fills, the page is short, `hasNext` is true and
-     * the cursor points at the last scanned row. That row may be hidden from the viewer, which is why every cursor
-     * is encrypted and bound to the viewer and query by [ProfileSearchCursors].
-     */
-    private inner class Scan(
-        private val viewer: UUID,
-        private val query: String,
-        private val upper: String,
-        private val limit: Int,
-        private var position: Position?,
-    ) {
-        val visible = mutableListOf<Visible>()
-        private var relationsAvailable = true
-        private var exhausted = false
-
-        val hasNext: Boolean get() = visible.size > limit || !exhausted
-
-        fun run() {
-            var batches = 0
-            while (visible.size <= limit && !exhausted && batches < MAX_SCAN_BATCHES) {
-                batches++
-                val batch = scan(viewer, query, upper, position, limit + 1)
-                exhausted = batch.size <= limit
-                val followees = followees(batch)
-                for (match in batch) {
-                    position = Position(match.rank, match.profile.userId)
-                    val follower = match.profile.userId in followees
-                    if (match.nicknameVisibleTo(viewer, follower)) visible += Visible(match, follower)
-                    if (visible.size > limit) break
-                }
-            }
-        }
-
-        fun resumeAt(): Position? =
-            when {
-                !hasNext -> null
-                visible.size > limit -> visible[limit - 1].match.let { Position(it.rank, it.profile.userId) }
-                else -> position
-            }
-
-        private fun followees(batch: List<Match>): Set<UUID> {
-            val pending = batch.filter { it.needsRelation(viewer) }.map { it.profile.userId }
-            if (pending.isEmpty() || !relationsAvailable) return emptySet()
-            val confirmed = viewerRelation.confirmedFollowees(viewer, pending)
-            if (confirmed == null) relationsAvailable = false
-            return confirmed.orEmpty()
-        }
     }
 
     private fun scan(
@@ -169,14 +140,7 @@ class ProfileSearch(
     private data class Match(
         val profile: Profile,
         val rank: Int,
-    ) {
-        fun needsRelation(viewer: UUID): Boolean = profile.userId != viewer && profile.visibility.dependsOnFollowers
-
-        fun nicknameVisibleTo(
-            viewer: UUID,
-            follower: Boolean,
-        ): Boolean = profile.visibility.nickname.visibleTo(profile.userId == viewer, follower)
-    }
+    )
 
     private data class Visible(
         val match: Match,
@@ -186,8 +150,5 @@ class ProfileSearch(
     private companion object {
         const val MAX_LIMIT = 100
         const val MAX_CURSOR_LENGTH = 512
-
-        /** Upper bound on scan batches per request; each batch costs one query and at most one social lookup. */
-        const val MAX_SCAN_BATCHES = 5
     }
 }

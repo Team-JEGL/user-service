@@ -17,7 +17,10 @@ import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.UUID
 
-/** Issue #8: FOLLOWERS nicknames reach followers only, with exact page sizes and cursors. */
+/**
+ * Issue #8 and D-V41-104: FOLLOWERS nicknames reach followers only, blocked users never appear, and each request
+ * scans a fixed window whose cursor is the last scanned candidate.
+ */
 @Testcontainers
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ProfileSearchFollowersTest {
@@ -25,6 +28,8 @@ class ProfileSearchFollowersTest {
     private val jdbc by lazy { JdbcClient.create(dataSource) }
     private val viewer = id(999)
     private val followees = mutableSetOf<UUID>()
+    private val blocked = mutableSetOf<UUID>()
+    private val unanswered = mutableSetOf<UUID>()
     private val calls = mutableListOf<List<UUID>>()
     private var available = true
     private val port =
@@ -32,7 +37,14 @@ class ProfileSearchFollowersTest {
             assertThat(viewerId).isEqualTo(viewer)
             assertThat(ownerIds).doesNotContain(viewer)
             calls += ownerIds.toList()
-            if (available) ownerIds.filter { it in followees }.toSet() else null
+            if (!available) return@ProfileViewerRelationPort emptyMap()
+            ownerIds.filter { it !in unanswered }.associateWith {
+                when (it) {
+                    in blocked -> ViewerRelation.BLOCKED
+                    in followees -> ViewerRelation.FOLLOWING
+                    else -> ViewerRelation.NONE
+                }
+            }
         }
     private val cursors = ProfileSearchCursors("test-secret-".repeat(4))
     private val search by lazy { ProfileSearch(jdbc, mock(ProfileEquipmentStore::class.java), port, cursors) }
@@ -64,6 +76,8 @@ class ProfileSearchFollowersTest {
     fun reset() {
         followees.clear()
         followees += setOf(id(2), id(4), id(6), id(8))
+        blocked.clear()
+        unanswered.clear()
         calls.clear()
         available = true
     }
@@ -86,7 +100,7 @@ class ProfileSearchFollowersTest {
     }
 
     @Test
-    fun `social outage hides FOLLOWERS candidates and calls social at most once per page`() {
+    fun `social outage keeps PUBLIC candidates, hides FOLLOWERS candidates and calls social once per page`() {
         available = false
 
         for (limit in 1..3) {
@@ -122,8 +136,9 @@ class ProfileSearchFollowersTest {
 
         assertThat(pages.flatMap { it.items }.map { it["userId"] }).containsExactly(id(100), id(131))
         assertThat(pages).allSatisfy { assertThat(it.items).hasSizeLessThanOrEqualTo(1) }
-        // The budget stops a request after five batches of two rows, so the hidden run takes several requests.
-        assertThat(pages.filter { it.items.isEmpty() && it.hasNext }).isNotEmpty()
+        // Each request scans exactly one candidate, so every hidden row costs one empty page and nothing more.
+        assertThat(pages).hasSize(32)
+        assertThat(pages.filter { it.items.isEmpty() && it.hasNext }).hasSize(30)
         assertThat(pages.last().nextCursor).isNull()
     }
 
@@ -139,7 +154,7 @@ class ProfileSearchFollowersTest {
             cursor?.let { issued += it }
         } while (page.hasNext)
 
-        // The scan budget makes some cursors resume after a hidden row; those are the ones that must stay opaque.
+        // Cursors point at the last scanned candidate, here mostly hidden rows; those must stay opaque.
         val positions = issued.map { requireNotNull(cursors.decode(viewer, "Gap", it)) }
         assertThat(positions.map { it.userId }).containsAnyElementsOf(hidden)
         for (value in issued) {
@@ -171,6 +186,93 @@ class ProfileSearchFollowersTest {
         assertThat(page.items.map { it["userId"] }).containsExactly(id(6), id(7))
         assertThat(page.hasNext).isFalse()
         assertThat(page.nextCursor).isNull()
+    }
+
+    @Test
+    fun `blocked candidates are dropped like missing users and never reach any page`() {
+        blocked += setOf(id(1), id(2), id(7))
+
+        // id(2) is followed but blocked: the block wins.
+        for (limit in 1..7) {
+            assertThat(paginate("Fol", limit)).describedAs("limit %d", limit).containsExactly(id(4), id(6), id(999))
+        }
+        assertThat(paginate("Fol_me", 1)).containsExactly(id(999))
+        assertThat(calls).isEmpty()
+    }
+
+    @Test
+    fun `the scan window, the social calls and the cursor do not depend on block or hide results`() {
+        for (limit in 1..7) {
+            val open = trace("Fol", limit)
+            blocked += (1..8).map(::id)
+            followees.clear()
+            val closed = trace("Fol", limit)
+            blocked.clear()
+            available = false
+            val outage = trace("Fol", limit)
+            available = true
+            followees += setOf(id(2), id(4), id(6), id(8))
+
+            assertThat(closed).describedAs("limit %d", limit).isEqualTo(open)
+            assertThat(outage).describedAs("limit %d", limit).isEqualTo(open)
+            // Every page but the last scans exactly `limit` candidates and sends them in one call.
+            assertThat(open.dropLast(1)).allSatisfy { (ids, _) -> assertThat(ids).hasSize(limit) }
+        }
+    }
+
+    @Test
+    fun `a failed chunk keeps its PUBLIC candidates and drops its FOLLOWERS candidates`() {
+        unanswered += setOf(id(1), id(2), id(7))
+
+        val items = search.search(viewer, "Fol", 10, null).items.associateBy { it["userId"] }
+
+        // id(2) is followed but unconfirmed, so it is hidden; id(4) and id(6) were confirmed in the same request.
+        assertThat(items.keys).containsExactly(id(1), id(4), id(6), id(7), id(999))
+        assertThat(items.getValue(id(7))).containsKey("nickname").doesNotContainKey("bio")
+        assertThat(calls).hasSize(1)
+    }
+
+    @Test
+    fun `a full page cursor resumes right after the last scanned candidate without skipping the peeked row`() {
+        // Scan order: 1 2 3 4 6 7 999 (5 is PRIVATE, 8 is not searchable). With limit 3 the first request scans
+        // 1..3 and only peeks at 4; 3 is hidden, so the page is short and the cursor still points at 3.
+        val first = search.search(viewer, "Fol", 3, null)
+        assertThat(first.items.map { it["userId"] }).containsExactly(id(1), id(2))
+        assertThat(first.hasNext).isTrue()
+        assertThat(cursors.decode(viewer, "Fol", first.nextCursor!!)?.userId).isEqualTo(id(3))
+        assertThat(calls.single()).containsExactly(id(1), id(2), id(3))
+
+        calls.clear()
+        val second = search.search(viewer, "Fol", 3, first.nextCursor)
+        assertThat(second.items.map { it["userId"] }).containsExactly(id(4), id(6), id(7))
+        assertThat(cursors.decode(viewer, "Fol", second.nextCursor!!)?.userId).isEqualTo(id(7))
+        assertThat(calls.single()).containsExactly(id(4), id(6), id(7))
+
+        calls.clear()
+        val last = search.search(viewer, "Fol", 3, second.nextCursor)
+        assertThat(last.items.map { it["userId"] }).containsExactly(id(999))
+        assertThat(last.hasNext).isFalse()
+        assertThat(last.nextCursor).isNull()
+        // The viewer's own row is never sent to social.
+        assertThat(calls).isEmpty()
+    }
+
+    /** Pages through [query] and records, per request, the ids sent to social and the decoded cursor. */
+    private fun trace(
+        query: String,
+        limit: Int,
+    ): List<Pair<List<UUID>, ProfileSearchCursors.Position?>> {
+        val trace = mutableListOf<Pair<List<UUID>, ProfileSearchCursors.Position?>>()
+        var cursor: String? = null
+        do {
+            calls.clear()
+            val page = search.search(viewer, query, limit, cursor)
+            val position = page.nextCursor?.let { cursors.decode(viewer, query, it) }
+            trace += calls.flatten() to position
+            assertThat(calls.size).isLessThanOrEqualTo(1)
+            cursor = page.nextCursor
+        } while (page.hasNext)
+        return trace
     }
 
     private fun paginate(

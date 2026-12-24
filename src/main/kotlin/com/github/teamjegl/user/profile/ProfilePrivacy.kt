@@ -7,31 +7,52 @@ import java.time.Instant
 import java.util.UUID
 
 /**
- * Follower check for `FOLLOWERS` fields (Issue #8, D-V41-91).
+ * What social-service confirmed about one owner for one viewer (Issue #8, D-V41-91·104).
  *
- * [confirmedFollowees] returns the subset of [ownerIds] that [viewerId] currently follows with an ACTIVE follow and
- * no block in either direction. It returns null when the relationship could not be confirmed (social-service
- * outage, timeout, rejected credentials, malformed response); callers then treat every owner as a non-follower
- * (fail-closed). Implementations never throw and never reveal which side of a block exists.
+ * [BLOCKED] covers a block in either direction; the direction is never known here. [UNKNOWN] means the lookup for
+ * that owner failed (outage, timeout, rejected credentials, malformed response): callers keep `PUBLIC` fields and
+ * hide `FOLLOWERS` fields, and do not treat the owner as blocked (D-V41-104 known limit).
+ */
+enum class ViewerRelation {
+    FOLLOWING,
+    NONE,
+    BLOCKED,
+    UNKNOWN,
+    ;
+
+    val follower: Boolean get() = this == FOLLOWING
+}
+
+/**
+ * Batch relationship check between a viewer and profile owners.
+ *
+ * [relations] returns the relation of [viewerId] to each owner. An owner missing from the map is
+ * [ViewerRelation.UNKNOWN], so an empty map is the fail-closed answer. The viewer is never looked up (callers handle
+ * self views). Implementations never throw and never reveal which side of a block exists.
  */
 fun interface ProfileViewerRelationPort {
-    fun confirmedFollowees(
+    fun relations(
         viewerId: UUID,
         ownerIds: Collection<UUID>,
-    ): Set<UUID>?
+    ): Map<UUID, ViewerRelation>
+
+    fun relation(
+        viewerId: UUID,
+        ownerId: UUID,
+    ): ViewerRelation = relations(viewerId, listOf(ownerId))[ownerId] ?: ViewerRelation.UNKNOWN
 
     fun isFollower(
         ownerId: UUID,
         viewerId: UUID,
-    ): Boolean = ownerId != viewerId && confirmedFollowees(viewerId, listOf(ownerId))?.contains(ownerId) == true
+    ): Boolean = ownerId != viewerId && relation(viewerId, ownerId).follower
 }
 
-/** Used when social-service is not configured: no follower is ever confirmed. */
+/** Used when social-service is not configured: every relation stays unknown. */
 class FailClosedProfileViewerRelationPort : ProfileViewerRelationPort {
-    override fun confirmedFollowees(
+    override fun relations(
         viewerId: UUID,
         ownerIds: Collection<UUID>,
-    ): Set<UUID>? = null
+    ): Map<UUID, ViewerRelation> = emptyMap()
 }
 
 enum class Visibility {

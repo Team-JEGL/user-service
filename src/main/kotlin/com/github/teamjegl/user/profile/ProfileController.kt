@@ -1,6 +1,7 @@
 package com.github.teamjegl.user.profile
 
 import jakarta.servlet.http.HttpServletRequest
+import org.springframework.http.CacheControl
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.HttpStatusCode
@@ -58,14 +59,23 @@ class ProfileProblem(
 
 @RestControllerAdvice
 class ProfileErrors : ResponseEntityExceptionHandler() {
+    /**
+     * Problems are per viewer (for example a 404 that may stand for a block, D-V41-104), so shared caches must not
+     * store them. Every [ProfileProblem] leaves through here with the same headers.
+     */
     @ExceptionHandler(ProfileProblem::class)
     fun profile(
         error: ProfileProblem,
         request: HttpServletRequest,
-    ): ProblemDetail =
-        problem(error.status, error.code, request.requestURI).apply {
-            error.extensions.forEach(::setProperty)
-        }
+    ): ResponseEntity<ProblemDetail> =
+        ResponseEntity
+            .status(error.status)
+            .cacheControl(CacheControl.noStore())
+            .body(
+                problem(error.status, error.code, request.requestURI).apply {
+                    error.extensions.forEach(::setProperty)
+                },
+            )
 
     override fun createResponseEntity(
         body: Any?,

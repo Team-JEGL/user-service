@@ -114,6 +114,94 @@ class ProfileViewGateTest {
         assertThat(sleeps).containsExactly(BUDGET_NANOS)
     }
 
+    @Test
+    fun `a pre-interrupted thread keeps the outcome, finishes the budget, and restores the flag`() {
+        val realSleepGate =
+            ProfileViewGate(
+                profiles,
+                { _, _ ->
+                    now += SOCIAL_NANOS
+                    Thread.currentThread().interrupt()
+                    emptyMap()
+                },
+                Duration.ofNanos(BUDGET_NANOS),
+                { now },
+                {
+                    assertThat(Thread.currentThread().isInterrupted).isFalse()
+                    sleeps += it
+                    now += it
+                },
+            )
+        try {
+            val view = timed { realSleepGate.view(owner, viewer) }
+            assertThat(view.profile).isSameAs(profile)
+            assertThat(view.follower).isFalse()
+            assertThat(sleeps).containsExactly(BUDGET_NANOS - SOCIAL_NANOS)
+            assertThat(Thread.currentThread().isInterrupted).isTrue()
+        } finally {
+            Thread.interrupted()
+        }
+
+        sleeps.clear()
+        val missingGate =
+            ProfileViewGate(
+                profiles,
+                { _, _ ->
+                    now += SOCIAL_NANOS
+                    Thread.currentThread().interrupt()
+                    emptyMap()
+                },
+                Duration.ofNanos(BUDGET_NANOS),
+                { now },
+                {
+                    assertThat(Thread.currentThread().isInterrupted).isFalse()
+                    sleeps += it
+                    now += it
+                },
+            )
+        try {
+            val error = assertThrows<ProfileProblem> { timed { missingGate.view(missing, viewer) } }
+            assertThat(error.status).isEqualTo(HttpStatus.NOT_FOUND)
+            assertThat(error.code).isEqualTo("USER_PROFILE_NOT_FOUND")
+            assertThat(sleeps).containsExactly(BUDGET_NANOS - SOCIAL_NANOS)
+            assertThat(Thread.currentThread().isInterrupted).isTrue()
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test
+    fun `an interrupt during sleep retries until the budget elapses and restores the interrupt flag`() {
+        var interruptedOnce = false
+        val retryingGate =
+            ProfileViewGate(
+                profiles,
+                { viewerId, ownerIds -> port.relations(viewerId, ownerIds).also { now += SOCIAL_NANOS } },
+                Duration.ofNanos(BUDGET_NANOS),
+                { now },
+                { remaining ->
+                    sleeps += remaining
+                    if (!interruptedOnce) {
+                        interruptedOnce = true
+                        now += PARTIAL_SLEEP_NANOS
+                        throw InterruptedException("stop")
+                    }
+                    now += remaining
+                },
+            )
+        try {
+            val view = timed { retryingGate.view(owner, viewer) }
+            assertThat(view.profile).isSameAs(profile)
+            assertThat(sleeps).containsExactly(
+                BUDGET_NANOS - SOCIAL_NANOS,
+                BUDGET_NANOS - SOCIAL_NANOS - PARTIAL_SLEEP_NANOS,
+            )
+            assertThat(Thread.currentThread().isInterrupted).isTrue()
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
     private fun <T> timed(action: () -> T): T {
         val started = now
         try {
@@ -126,5 +214,6 @@ class ProfileViewGateTest {
     private companion object {
         const val BUDGET_NANOS = 1_000L
         const val SOCIAL_NANOS = 70L
+        const val PARTIAL_SLEEP_NANOS = 200L
     }
 }

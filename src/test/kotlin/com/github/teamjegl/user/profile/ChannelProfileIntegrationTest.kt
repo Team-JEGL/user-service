@@ -348,6 +348,7 @@ class ChannelProfileIntegrationTest {
         ).andExpect {
             status { isOk() }
             jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(0) }
             jsonPath("$.resolved.displayName") { value("BotChan") }
             jsonPath("$.resolved.bio") { value(null) }
             jsonPath("$.resolved.sources.bio") { value("CLEAR") }
@@ -361,9 +362,22 @@ class ChannelProfileIntegrationTest {
         getResolvedChannel(viewerToken, aiUserId, channelId).andExpect {
             status { isOk() }
             jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(0) }
             jsonPath("$.displayName") { value("BotChan") }
             jsonPath("$.imageUrl") { value("/api/v1/profiles/$aiUserId/channels/$channelId/image") }
             jsonPath("$.bio") { value(null) }
+        }
+        mvc
+            .put("$INTERNAL_AI_PROFILES/$aiUserId") {
+                header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+                contentType = MediaType.APPLICATION_JSON
+                content = """{"approvedConfigVersion":2,"nickname":"AiChan","bio":"AI base bio","actorTags":["GOD"]}"""
+            }.andExpect { status { isOk() } }
+        getResolvedChannel(viewerToken, aiUserId, channelId).andExpect {
+            status { isOk() }
+            jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(1) }
+            jsonPath("$.actorTags[0]") { value("GOD") }
         }
         mvc
             .get("$INTERNAL_AI_PROFILES/$humanUserId/channels/$channelId") {

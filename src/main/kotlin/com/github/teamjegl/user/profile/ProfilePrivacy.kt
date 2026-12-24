@@ -112,6 +112,7 @@ internal fun Profile.publicView(
         val visibleEquipment = equipment.visibleTo(owner = owner, includeBadges = badgeAllowed)
         put("userId", userId)
         put("actorKind", actorKind)
+        put("actorTags", actorTags)
         if (visibility.nickname.visibleTo(owner, follower)) put("nickname", nickname)
         if (visibility.image.visibleTo(owner, follower)) put("imageUrl", imageUrl)
         if (visibility.bio.visibleTo(owner, follower)) put("bio", bio)

@@ -315,6 +315,10 @@ components:
     ActorKind:
       type: string
       enum: [HUMAN, AI]
+    ActorTag:
+      type: string
+      enum: [GOD]
+      description: Auxiliary display tag for AI profiles (Duet-D03). Always empty for HUMAN profiles.
     Visibility:
       type: string
       enum: [PUBLIC, FOLLOWERS, PRIVATE]
@@ -442,12 +446,17 @@ components:
           minimum: 0
     PublicProfileCard:
       type: object
-      required: [userId, actorKind, equipment, appearance]
+      required: [userId, actorKind, actorTags, equipment, appearance]
       properties:
         userId:
           $ref: "#/components/schemas/UuidV7"
         actorKind:
           $ref: "#/components/schemas/ActorKind"
+        actorTags:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/ActorTag"
         nickname:
           type: string
         imageUrl:

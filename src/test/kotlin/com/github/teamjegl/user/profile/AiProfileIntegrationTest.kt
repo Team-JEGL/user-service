@@ -142,6 +142,7 @@ class AiProfileIntegrationTest {
                 status { isOk() }
                 jsonPath("$.userId") { value(aiUserId.toString()) }
                 jsonPath("$.actorKind") { value("AI") }
+                jsonPath("$.actorTags.length()") { value(0) }
                 jsonPath("$.nickname") { value("PublicAiOne") }
                 jsonPath("$.bio") { value("Hello world") }
                 jsonPath("$.approvedConfigVersion") { doesNotExist() }
@@ -154,8 +155,31 @@ class AiProfileIntegrationTest {
                 status { isOk() }
                 jsonPath("$.items[0].userId") { value(aiUserId.toString()) }
                 jsonPath("$.items[0].actorKind") { value("AI") }
+                jsonPath("$.items[0].actorTags.length()") { value(0) }
                 jsonPath("$.items[0].nickname") { value("PublicAiOne") }
             }
+    }
+
+    @Test
+    fun `ai profile supports GOD auxiliary tag on internal, public, and search APIs while keeping actorKind AI`() {
+        val aiUserId = newProfileId()
+        val viewerId = newProfileId()
+        val serviceToken = signToken(audiences = listOf("user-service"))
+        val viewerToken =
+            signToken(
+                audiences = listOf("user-service"),
+                subject = viewerId.toString(),
+                clientId = "web-bff",
+                scope = "user.profile.public:read user.profile:read",
+                extraClaims = mapOf("roles" to listOf("USER"), "sid" to "god-viewer-session"),
+            )
+
+        val v1Body = """{"approvedConfigVersion":1,"nickname":"GodTagAiOne","bio":"Lore keeper","actorTags":["GOD"]}"""
+        val v1Etag = provisionAiProfile(aiUserId, serviceToken, v1Body)
+        verifyGodTagInternal(mvc, aiUserId, serviceToken, v1Body, v1Etag)
+        assertThat(outboxCount(aiUserId)).isEqualTo(1)
+        verifyGodTagPublicAndUpgrade(mvc, aiUserId, serviceToken, viewerToken, v1Etag)
+        assertThat(outboxCount(aiUserId)).isEqualTo(2)
     }
 
     @Test
@@ -239,6 +263,12 @@ class AiProfileIntegrationTest {
                 """{"approvedConfigVersion":1,"nickname":"ValidName","preferences":{"timeZone":"Mars/Phobos"}}""",
                 """{"approvedConfigVersion":1,"nickname":"ValidName","preferences":{"appearanceMode":"AUTO"}}""",
                 """{"approvedConfigVersion":1,"nickname":"ValidName","actorKind":"HUMAN"}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":null}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":"GOD"}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":["AI"]}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":["ADMIN"]}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":[123]}""",
+                """{"approvedConfigVersion":1,"nickname":"ValidName","actorTags":["GOD","GOD"]}""",
             )
         badPayloads.forEach { payload ->
             mvc
@@ -654,4 +684,91 @@ class AiProfileIntegrationTest {
             jwksServer.stop(0)
         }
     }
+}
+
+private fun verifyGodTagInternal(
+    mvc: MockMvc,
+    aiUserId: UUID,
+    serviceToken: String,
+    v1Body: String,
+    v1Etag: String,
+) {
+    mvc
+        .get("$INTERNAL_AI_PROFILES/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(1) }
+            jsonPath("$.actorTags[0]") { value("GOD") }
+        }
+    mvc
+        .put("$INTERNAL_AI_PROFILES/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+            contentType = MediaType.APPLICATION_JSON
+            content = v1Body
+        }.andExpect {
+            status { isOk() }
+            header { string(HttpHeaders.ETAG, v1Etag) }
+            jsonPath("$.actorTags[0]") { value("GOD") }
+        }
+    mvc
+        .put("$INTERNAL_AI_PROFILES/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"approvedConfigVersion":1,"nickname":"GodTagAiOne","bio":"Lore keeper","actorTags":[]}"""
+        }.andExpect {
+            status { isConflict() }
+            jsonPath("$.code") { value("USER_AI_CONFIG_VERSION_CONFLICT") }
+            jsonPath("$.currentApprovedConfigVersion") { value(1) }
+        }
+}
+
+private fun verifyGodTagPublicAndUpgrade(
+    mvc: MockMvc,
+    aiUserId: UUID,
+    serviceToken: String,
+    viewerToken: String,
+    v1Etag: String,
+) {
+    mvc
+        .get("$PROFILE_COLLECTION/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $viewerToken")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(1) }
+            jsonPath("$.actorTags[0]") { value("GOD") }
+        }
+    mvc
+        .get(PROFILE_COLLECTION) {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $viewerToken")
+            param("query", "GodTagAi")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.items[0].userId") { value(aiUserId.toString()) }
+            jsonPath("$.items[0].actorKind") { value("AI") }
+            jsonPath("$.items[0].actorTags.length()") { value(1) }
+            jsonPath("$.items[0].actorTags[0]") { value("GOD") }
+        }
+    mvc
+        .put("$INTERNAL_AI_PROFILES/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $serviceToken")
+            header(HttpHeaders.IF_MATCH, v1Etag)
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"approvedConfigVersion":2,"nickname":"GodTagAiOne","bio":"Lore keeper","actorTags":[]}"""
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(0) }
+            jsonPath("$.approvedConfigVersion") { value(2) }
+        }
+    mvc
+        .get("$PROFILE_COLLECTION/$aiUserId") {
+            header(HttpHeaders.AUTHORIZATION, "Bearer $viewerToken")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.actorKind") { value("AI") }
+            jsonPath("$.actorTags.length()") { value(0) }
+        }
 }

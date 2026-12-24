@@ -71,6 +71,7 @@ data class ChannelProfileSnapshot(
     val channelId: UUID,
     val scopeKind: SpaceScopeKind = SpaceScopeKind.CHANNEL,
     val actorKind: ActorKind,
+    val actorTags: List<ActorTag> = emptyList(),
     val retentionPolicyKey: String? = null,
     val overrides: ChannelProfileOverrides,
     val resolved: ResolvedOwnerChannelProfile,
@@ -115,6 +116,7 @@ internal data class ChannelProfileRecord(
             channelId = channelId,
             scopeKind = scopeKind,
             actorKind = profile.actorKind,
+            actorTags = profile.actorTags,
             retentionPolicyKey = retentionPolicyKey,
             overrides =
                 ChannelProfileOverrides(
@@ -209,6 +211,7 @@ internal data class ChannelProfileRecord(
             put("channelId", channelId)
             put("scopeKind", scopeKind)
             put("actorKind", profile.actorKind)
+            put("actorTags", profile.actorTags)
             put("retentionPolicyKey", retentionPolicyKey)
             if (displayNameAllowed) put("displayName", resolveDisplayName(profile))
             if (imageAllowed) put("imageUrl", resolveImageUrl(profile))

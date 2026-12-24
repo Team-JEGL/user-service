@@ -26,6 +26,10 @@ enum class ActorKind {
     AI,
 }
 
+enum class ActorTag {
+    GOD,
+}
+
 data class Preferences(
     val locale: String,
     val timeZone: String,
@@ -52,6 +56,7 @@ data class Profile(
     @get:JsonIgnore val privacyUpdatedAt: Instant = createdAt,
     @get:JsonIgnore val nicknameChangedAt: Instant? = null,
     val actorKind: ActorKind = ActorKind.HUMAN,
+    val actorTags: List<ActorTag> = emptyList(),
     val equipment: ProfileEquipment = ProfileEquipment(),
     val badgeCount: Int = 0,
     @get:JsonIgnore val aiConfigVersion: Long? = null,
@@ -313,8 +318,14 @@ internal fun ResultSet.toProfile(): Profile {
         instant("privacy_updated_at") ?: createdAt,
         instant("nickname_changed_at"),
         ActorKind.valueOf(getString("actor_kind")),
+        actorTags = actorTags("actor_tags"),
         aiConfigVersion = getObject("ai_config_version", Long::class.javaObjectType),
     )
+}
+
+private fun ResultSet.actorTags(column: String): List<ActorTag> {
+    val values = getArray(column)?.array as? Array<*> ?: return emptyList()
+    return values.map { ActorTag.valueOf(it.toString()) }
 }
 
 internal fun requireMatch(

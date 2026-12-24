@@ -16,6 +16,7 @@ data class AiProfileUpsertCommand(
     val bio: String?,
     val preferences: Preferences,
     val searchable: Boolean,
+    val actorTags: List<ActorTag> = emptyList(),
 )
 
 data class AiProfileUpsertResult(
@@ -26,6 +27,7 @@ data class AiProfileUpsertResult(
 data class AiProfileResponse(
     val userId: UUID,
     val actorKind: ActorKind,
+    val actorTags: List<ActorTag>,
     val ready: Boolean,
     val approvedConfigVersion: Long,
     val nickname: String,
@@ -47,6 +49,7 @@ internal fun Profile.toAiProfileResponse(): AiProfileResponse =
     AiProfileResponse(
         userId = userId,
         actorKind = actorKind,
+        actorTags = actorTags,
         ready = true,
         approvedConfigVersion = requireNotNull(aiConfigVersion),
         nickname = nickname,
@@ -67,7 +70,7 @@ internal fun Profile.toAiProfileResponse(): AiProfileResponse =
 internal object AiProfileUpsertParser {
     private const val BIO_LIMIT = 1000
     private const val PREFERENCE_TEXT_LIMIT = 64
-    private val fields = setOf("approvedConfigVersion", "nickname", "bio", "preferences", "searchable")
+    private val fields = setOf("approvedConfigVersion", "nickname", "bio", "preferences", "searchable", "actorTags")
     private val preferenceFields = setOf("locale", "timeZone", "appearanceMode")
 
     fun parse(
@@ -81,12 +84,14 @@ internal object AiProfileUpsertParser {
         val bio = parseBio(body.get("bio"))
         val preferences = parsePreferences(body.get("preferences"), defaultLocale, defaultTimeZone)
         val searchable = parseSearchable(body.get("searchable"))
+        val actorTags = parseActorTags(body.get("actorTags"))
         return AiProfileUpsertCommand(
             approvedConfigVersion = version,
             nickname = nickname,
             bio = bio,
             preferences = preferences,
             searchable = searchable,
+            actorTags = actorTags,
         )
     }
 
@@ -165,6 +170,18 @@ internal object AiProfileUpsertParser {
     }
 }
 
+private fun parseActorTags(node: JsonNode?): List<ActorTag> {
+    if (node == null) return emptyList()
+    if (!node.isArray) invalid("/actorTags")
+    val seen = linkedSetOf<ActorTag>()
+    node.forEachIndexed { index, element ->
+        val value = element.takeIf { it.isString }?.asString("") ?: invalid("/actorTags/$index")
+        val tag = ActorTag.entries.find { it.name == value } ?: invalid("/actorTags/$index")
+        if (!seen.add(tag)) invalid("/actorTags/$index")
+    }
+    return seen.sortedBy { it.ordinal }
+}
+
 @Service
 class AiProfiles(
     private val jdbc: JdbcClient,
@@ -223,12 +240,14 @@ class AiProfiles(
                 """
                 insert into profile(
                     user_id, nickname, bio, locale, time_zone, appearance_mode,
-                    level, total_experience, searchable, actor_kind, ai_config_version,
+                    level, total_experience, searchable, actor_kind, actor_tags, ai_config_version,
                     created_at, updated_at
                 )
                 values (
                     :id, :nickname, :bio, :locale, :zone, :appearanceMode,
-                    :level, :experience, :searchable, 'AI', :configVersion,
+                    :level, :experience, :searchable, 'AI',
+                    coalesce(string_to_array(nullif(:actorTags, ''), ','), '{}'::text[]),
+                    :configVersion,
                     clock_timestamp(), clock_timestamp()
                 )
                 """.trimIndent(),
@@ -241,6 +260,7 @@ class AiProfiles(
             .param("level", growth.level)
             .param("experience", growth.totalExperience)
             .param("searchable", command.searchable)
+            .param("actorTags", command.actorTags.joinToString(",") { it.name })
             .param("configVersion", command.approvedConfigVersion)
             .update()
         val created = requireNotNull(loadProfile(userId, aiOnly = true, lock = ""))
@@ -301,6 +321,7 @@ class AiProfiles(
                     time_zone = :zone,
                     appearance_mode = :appearanceMode,
                     searchable = :searchable,
+                    actor_tags = coalesce(string_to_array(nullif(:actorTags, ''), ','), '{}'::text[]),
                     ai_config_version = :configVersion,
                     nickname_changed_at = case when :nicknameChanged then clock_timestamp() else nickname_changed_at end,
                     revision = revision + 1,
@@ -314,6 +335,7 @@ class AiProfiles(
             .param("zone", command.preferences.timeZone)
             .param("appearanceMode", command.preferences.appearanceMode.name)
             .param("searchable", command.searchable)
+            .param("actorTags", command.actorTags.joinToString(",") { it.name })
             .param("configVersion", command.approvedConfigVersion)
             .param("nicknameChanged", nicknameChanged)
             .update()
@@ -329,7 +351,8 @@ class AiProfiles(
         current.nickname == command.nickname &&
             current.bio == command.bio &&
             current.preferences == command.preferences &&
-            current.searchable == command.searchable
+            current.searchable == command.searchable &&
+            current.actorTags == command.actorTags
 
     private fun lockGrowth(userId: UUID): Growth {
         jdbc

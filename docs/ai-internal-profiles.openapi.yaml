@@ -4,9 +4,10 @@ info:
   version: 1.0.0
   description: >-
     Service-only synchronous provisioning, approved-config-version updates, and readiness lookup
-    for AI user profiles (P1-07a, D-V41-27, D-V41-42). AI profiles share the exact same profile
-    table and public card contracts as HUMAN profiles (distinguished by actorKind=AI) and are
-    never provisioned through the human auth.account.activated.v1 Kafka consumer.
+    for AI user profiles (P1-07a, D-V41-27, D-V41-42, D-V41-43, Duet-D03). AI profiles share the
+    exact same profile table and public card contracts as HUMAN profiles (distinguished by
+    actorKind=AI, with optional auxiliary actorTags such as GOD) and are never provisioned through
+    the human auth.account.activated.v1 Kafka consumer.
 paths:
   /api/v1/internal/ai-profiles/{userId}:
     parameters:
@@ -174,6 +175,10 @@ components:
       type: string
       format: uuid
       pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    ActorTag:
+      type: string
+      enum: [GOD]
+      description: Auxiliary display tag for AI profiles (Duet-D03). Keeps actorKind=AI unchanged.
     AiProfileUpsertRequest:
       type: object
       additionalProperties: false
@@ -208,11 +213,18 @@ components:
         searchable:
           type: boolean
           default: true
+        actorTags:
+          type: array
+          uniqueItems: true
+          default: []
+          items:
+            $ref: "#/components/schemas/ActorTag"
     AiProfileResponse:
       type: object
       required:
         - userId
         - actorKind
+        - actorTags
         - ready
         - approvedConfigVersion
         - nickname
@@ -231,6 +243,11 @@ components:
         actorKind:
           type: string
           enum: [AI]
+        actorTags:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/ActorTag"
         ready:
           type: boolean
           enum: [true]

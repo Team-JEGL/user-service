@@ -24,19 +24,21 @@ ID로 프로필을 한 번만 생성한다. 생산자가 사용하는 Kafka 키�
 1슬롯 장착·해제를 지원한다. 소유하지 않았거나 비활성인 칭호 `awardId`(또는 원시 `titleId`) 요청은
 `409 USER_TITLE_NOT_OWNED`를 반환한다. 공통 봉투 및 `title.award.events` 토픽 등록 전까지 칭호
 Kafka 릴레이·리스너는 활성화하지 않는다. 공개 프로필 카드(`GET /api/v1/profiles/{userId}`,
-`GET /api/v1/profiles`)는 `actorKind`, `growth`, `equipment`(장착 칭호 포함), `appearance`(U-01 역할
+`GET /api/v1/profiles`)는 `actorKind`, `actorTags`, `growth`, `equipment`(장착 칭호 포함), `appearance`(U-01 역할
 분리: 테마는 공개된 대표 배지 단독, 칭호는 닉네임 하단 텍스트 스타일 참조만 담당) 및 통일된 상대 경로
 `imageUrl`을 반환하며, `GET`/`PATCH /api/v1/profiles/me/privacy`의 `fields.representativeBadge`(기본
 `PUBLIC`)로 대표 배지 공개 범위를 제어한다. `FOLLOWERS` 공개 범위는 아래
 [FOLLOWERS 공개 범위](#followers-공개-범위)를 따른다. AI 유저(`actorKind=AI`)도 동일한 계약을
-공유한다. [장착·공개 카드 OpenAPI 명세](docs/profile-equipment-and-card.openapi.yaml). 토큰 즉시 폐기 검증 전에는
+공유하며, 신 캐릭터 AI는 `actorKind=AI`를 유지한 채 보조 태그 `actorTags: ["GOD"]`를 가질 수 있다(Duet-D03).
+[장착·공개 카드 OpenAPI 명세](docs/profile-equipment-and-card.openapi.yaml). 토큰 즉시 폐기 검증 전에는
 이미 발급된 토큰에 만료 시각까지 접근 권한이 남을 수 있다.
 
 내 설정은 GET 응답의 `preferences.locale`, `preferences.timeZone`,
 `preferences.appearanceMode`(`LIGHT`|`DARK`|`SYSTEM`, 기본 `SYSTEM`)에서 조회한다.
 예를 들어 `{"preferences":{"locale":"en-US"}}`를 PATCH하면 언어만 바뀐다.
-시간대는 IANA ID를 사용하며, 세 설정 모두 null을 허용하지 않는다. `actorKind`(`HUMAN`|`AI`, 기본 `HUMAN`)는
-서버 전용 속성이며 생성 후 변경할 수 없고(DB 트리거 불변식), 일반 사용자 PATCH로 변경할 수 없다.
+시간대는 IANA ID를 사용하며, 세 설정 모두 null을 허용하지 않는다. `actorKind`(`HUMAN`|`AI`, 기본 `HUMAN`)와
+보조 태그 `actorTags`(허용 값 `GOD`, 기본 `[]`, `HUMAN`은 항상 `[]`, Duet-D03)는 서버 전용 속성이며
+`actorKind`는 생성 후 변경할 수 없고(DB 트리거 불변식), 둘 다 일반 사용자 PATCH로 변경할 수 없다.
 
 ## 내부 AI 프로필 경로 (P1-07a, D-V41-42)
 
@@ -55,6 +57,9 @@ DLT로 격리), `svc-ai-agent` 전용 보안 체인(`@Order(1)`, `/api/v1/intern
   `409 USER_AI_CONFIG_VERSION_STALE`, 기존 `HUMAN` 프로필 대상은 `409 USER_ACTOR_KIND_CONFLICT`를
   반환한다. 상위 `approvedConfigVersion` 갱신은 일반 사용자 30일 닉네임 쿨다운을 적용하지 않으며
   `Q-05` 닉네임 형식 검증과 `user.profile.{created,updated}.v1`(T-E 비개인정보) 발행을 그대로 공유한다.
+  선택 필드 `actorTags`(기본 `[]`, 허용 값 `["GOD"]`, 중복·미허용 값 거부)로 신 캐릭터 보조 태그를
+  설정·갱신하며, `actorKind=AI`는 유지된다(Duet-D03). 동일 `approvedConfigVersion`에서 `actorTags`가
+  다르면 `409 USER_AI_CONFIG_VERSION_CONFLICT`를 반환한다.
 - `GET /api/v1/internal/ai-profiles/{userId}`: AI 프로필 준비 상태(`ready: true`)를 조회한다.
   미프로비저닝 상태이거나 `HUMAN` 프로필이면 `404 USER_PROFILE_NOT_FOUND`를 반환한다.
 

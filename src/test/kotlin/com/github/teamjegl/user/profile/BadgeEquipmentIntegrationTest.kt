@@ -528,6 +528,7 @@ class BadgeEquipmentIntegrationTest {
                     status { isOk() }
                     jsonPath("$.preferences.appearanceMode") { value("SYSTEM") }
                     jsonPath("$.actorKind") { value("HUMAN") }
+                    jsonPath("$.actorTags.length()") { value(0) }
                 }.andReturn()
         val initialEtag = requireNotNull(initial.response.getHeader(HttpHeaders.ETAG))
 
@@ -551,12 +552,13 @@ class BadgeEquipmentIntegrationTest {
             jsonPath("$.preferences.appearanceMode") { value("LIGHT") }
         }
 
-        // Invalid appearanceMode, manual theme override (U-05), and actorKind mutation are rejected.
+        // Invalid appearanceMode, manual theme override (U-05), and actorKind/actorTags mutation are rejected.
         for (invalidBody in listOf(
             """{"preferences":{"appearanceMode":null}}""",
             """{"preferences":{"appearanceMode":"AUTO"}}""",
             """{"preferences":{"themeKey":"sky"}}""",
             """{"actorKind":"AI"}""",
+            """{"actorTags":["GOD"]}""",
         )) {
             patchProfile(token, "*", invalidBody).andExpect {
                 status { isBadRequest() }
@@ -565,6 +567,7 @@ class BadgeEquipmentIntegrationTest {
         }
         assertThat(profiles.get(userId).preferences.appearanceMode).isEqualTo(AppearanceMode.LIGHT)
         assertThat(profiles.get(userId).actorKind).isEqualTo(ActorKind.HUMAN)
+        assertThat(profiles.get(userId).actorTags).isEmpty()
     }
 
     @Test

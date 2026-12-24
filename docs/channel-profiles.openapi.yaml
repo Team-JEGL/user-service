@@ -604,6 +604,10 @@ components:
     ActorKind:
       type: string
       enum: [HUMAN, AI]
+    ActorTag:
+      type: string
+      enum: [GOD]
+      description: Auxiliary display tag for AI profiles (Duet-D03). Always empty for HUMAN profiles.
     SpaceScopeKind:
       type: string
       enum: [CHANNEL]
@@ -824,6 +828,7 @@ components:
         - channelId
         - scopeKind
         - actorKind
+        - actorTags
         - retentionPolicyKey
         - overrides
         - resolved
@@ -839,6 +844,11 @@ components:
           $ref: "#/components/schemas/SpaceScopeKind"
         actorKind:
           $ref: "#/components/schemas/ActorKind"
+        actorTags:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/ActorTag"
         retentionPolicyKey:
           type: string
           nullable: true
@@ -868,6 +878,7 @@ components:
         - channelId
         - scopeKind
         - actorKind
+        - actorTags
         - retentionPolicyKey
         - equipment
         - appearance
@@ -881,6 +892,11 @@ components:
           $ref: "#/components/schemas/SpaceScopeKind"
         actorKind:
           $ref: "#/components/schemas/ActorKind"
+        actorTags:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/ActorTag"
         retentionPolicyKey:
           type: string
           nullable: true

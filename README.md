@@ -236,17 +236,43 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
 동기화되지만 레벨 상승 이벤트가 도착하기 전에는 기존 프로필 레벨 또는 설정된
 초기 레벨이 표시된다.
 
-## 칭호 지급·회수 이벤트 consumer 배포와 롤백
+## 배지·칭호 지급·회수 이벤트 consumer 배포와 롤백
+
+`badge.award.events` consumer(그룹 `user-service-badge`)는 `badge.award.granted.v1`과
+`badge.award.revoked.v1`(common-contracts 1.7.0)을 처리하며, 기본값은 켜져 있다
+(`USER_BADGE_AWARD_CONSUMER_ENABLED=true`). `badge.award.events`는 기존 배지 지급 소비로 이미
+활성화된 토픽이고, DL-U03 회수 소비자는 DL-R02(`reward-service`) 회수 발행 flag ON보다 먼저
+배포·활성화돼야 이전 버전이 회수 이벤트를 무시·커밋해 유실하는 사고를 막는다.
+운영 환경에서 consumer flag(`USER_BADGE_AWARD_CONSUMER_ENABLED`, `USER_TITLE_AWARD_CONSUMER_ENABLED`)를
+변경할 때는 사용자 승인이 필요하다.
+
+- 배지 배포: V15~V17 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만
+  `reward-service`의 배지 회수 발행 flag를 켠다.
+- 배지 롤백: 먼저 `reward-service`의 회수 발행 flag를 끄고(또는 `USER_BADGE_AWARD_CONSUMER_ENABLED=false`로
+  소비자를 멈춘 뒤) 이전 버전으로 되돌린다. V15(`event_version default 1`)와 V16(`badge_id` nullable)은
+  이전 버전과 호환된다.
+- 실패·지표·비노출: 스키마·계약 위반 메시지는 재시도 없이 각 토픽의 `.user-service.dlt`로 전달하고
+  DLT 헤더에서 예외 메시지·스택트레이스를 제외한다. 오류 지표 `user.kafka.consumer.dlt`는 `topic`과
+  `exception` 라벨만 기록하며, 회수 로그·오류 응답·지표에는 배지·칭호 코드, 조건, 공개 여부를 넣지 않는다.
 
 `title.award.events` consumer(그룹 `user-service-title`)는 `title.award.granted.v1`과
 `title.award.revoked.v1`을 처리하며, 기본값은 꺼져 있다(`USER_TITLE_AWARD_CONSUMER_ENABLED=false`).
 회수를 처리하지 못하는 이전 버전은 `title.award.revoked.v1`을 inbox에 기록하지 않고 ack하므로,
 그 인스턴스가 받은 회수 이벤트는 유실된다.
 
-- 배포: V12 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만 consumer를 켠다.
+- 칭호 배포: V12 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만 consumer를 켠다.
   교체 중에는 이전 버전과 새 버전이 섞이므로 consumer를 켜지 않는다.
-- 롤백: consumer를 먼저 끄고(모든 인스턴스에서 리스너 정지를 확인), 그다음 이전 버전으로 되돌린다.
+- 칭호 롤백: consumer를 먼저 끄고(모든 인스턴스에서 리스너 정지를 확인), 그다음 이전 버전으로 되돌린다.
   V12 컬럼은 null을 허용하는 추가 컬럼이라 이전 버전과 함께 남겨 두어도 된다.
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `USER_BADGE_AWARD_CONSUMER_ENABLED` | `badge.award.events` 소비자 활성화(기본 `true`, 운영 변경 시 사용자 승인 필요) |
+| `USER_BADGE_AWARD_CONSUMER_GROUP` | 기본 `user-service-badge` |
+| `USER_BADGE_AWARD_DEAD_LETTER_TOPIC` | 기본 `badge.award.events.user-service.dlt` |
+| `USER_TITLE_AWARD_CONSUMER_ENABLED` | `title.award.events` 소비자 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
+| `USER_TITLE_AWARD_CONSUMER_GROUP` | 기본 `user-service-title` |
+| `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` | 기본 `title.award.events.user-service.dlt` |
 
 ## 저장소 포트
 

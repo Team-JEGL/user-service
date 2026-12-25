@@ -1,5 +1,6 @@
 package com.github.teamjegl.user.profile
 
+import org.slf4j.LoggerFactory
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.annotation.KafkaListener
 import org.springframework.kafka.support.KafkaHeaders
@@ -230,6 +231,8 @@ class TitleOwnership(
     private val outbox: ProfileOutbox,
     private val tombstones: TitleAwardTombstones,
 ) {
+    private val logger = LoggerFactory.getLogger(javaClass)
+
     /**
      * Applies a grant (version 1). A grant never overwrites a stored state: an existing row already has
      * version >= 1. When a revocation arrived first, the grant is stored in the tombstone's terminal status
@@ -292,12 +295,24 @@ class TitleOwnership(
         val existing = findAward(revocation.awardId)
         if (existing == null) {
             tombstones.recordRevocation(revocation)
+            logger.info(
+                "Recorded title award revocation tombstone awardId={} status={}",
+                revocation.awardId,
+                revocation.status,
+            )
         } else {
             requireSameSubject(existing.userId, existing.titleId, revocation.userId, revocation.titleId)
         }
         // Only an event newer than the stored state is applied (a grant is 1, a revocation 2).
         val applied = existing != null && existing.version < revocation.version
-        if (applied) terminate(requireNotNull(existing), revocation.status, revocation.version, revocation.revokedAt)
+        if (applied) {
+            terminate(requireNotNull(existing), revocation.status, revocation.version, revocation.revokedAt)
+            logger.info(
+                "Applied title award revocation awardId={} status={}",
+                revocation.awardId,
+                revocation.status,
+            )
+        }
         return applied
     }
 

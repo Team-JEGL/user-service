@@ -49,7 +49,6 @@ import java.util.concurrent.TimeUnit
         "user.profile.retry-interval=PT1M",
         "user.profile.retry-attempts=2",
         "user.title-award.consumer.enabled=true",
-        "user.badge-revocation.consumer.enabled=true",
         "storage.profile-images.endpoint=http://127.0.0.1:9",
         "storage.profile-images.region=us-east-1",
         "storage.profile-images.bucket=test-bucket",

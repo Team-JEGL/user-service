@@ -8,6 +8,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry
@@ -25,9 +26,10 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Verifies the default revocation-OFF configuration (badge grant defaults to true, revocation defaults to false)
- * alongside title grant ON: grant consumption continues uninterrupted on the existing consumer groups while
- * badge and title revocation events are ignored without sending to DLT.
+ * Verifies the default badge-revocation-OFF configuration (badge grant defaults to true, badge revocation defaults
+ * to false) alongside title consumer ON: badge grant consumption continues on `user-service-badge` while badge
+ * revocation events are ignored without sending to DLT, and title grant/revocation both apply normally under
+ * `USER_TITLE_AWARD_CONSUMER_ENABLED=true`.
  */
 @SpringBootTest(
     classes = [UserServiceApplication::class],
@@ -69,50 +71,83 @@ class AwardConsumerRevocationOffIntegrationTest {
     @Autowired
     private lateinit var listenerRegistry: KafkaListenerEndpointRegistry
 
+    @Value("\${user.badge-revocation.consumer.enabled:false}")
+    private var badgeRevocationEnabled: Boolean = true
+
     @MockitoBean
     @Suppress("UnusedPrivateProperty")
     private lateinit var decoder: JwtDecoder
 
     @Test
-    fun `when revocation flag is OFF grants keep consuming on existing groups and revocations are ignored`() {
+    fun `when badge revocation flag is OFF badge grants keep consuming and badge revocations are ignored`() {
         assertListenersRunningOnExistingGroups()
+        assertThat(badgeRevocationEnabled).isFalse()
 
         val userId = newProfileId()
         profiles.create(newProfileId(), userId)
         val badgeAward1 = newProfileId()
         val badgeId = newProfileId()
-        val titleAward1 = newProfileId()
-        val titleId = newProfileId()
         send(BADGE_AWARD_TOPIC, badgeAward1, badgeGrantEvent(newProfileId(), badgeAward1, badgeId, userId, 1L))
-        send(TITLE_AWARD_TOPIC, titleAward1, titleGrantEvent(newProfileId(), titleAward1, titleId, userId))
         await().atMost(TIMEOUT).untilAsserted {
             assertThat(badgeOwnership.findActiveAward(userId, badgeAward1)).isNotNull()
-            assertThat(titleOwnership.findActiveAward(userId, titleAward1)).isNotNull()
         }
 
-        // Send valid and malformed revocations, followed by second grants to confirm consumer progression.
+        // Send valid and malformed badge revocations, then a second grant to confirm consumer progression.
         val badgeRevokeEventId = newProfileId()
-        val titleRevokeEventId = newProfileId()
         val badgeAward2 = newProfileId()
-        val titleAward2 = newProfileId()
-        sendRevocationsThenGrants(
-            userId,
-            badgeId,
-            badgeAward1,
-            badgeAward2,
-            badgeRevokeEventId,
-            titleId,
-            titleAward1,
-            titleAward2,
-            titleRevokeEventId,
-        )
+        val badgeRevoked = badgeRevokedEvent(badgeRevokeEventId, badgeAward1, badgeId, userId)
+        val badBadgeRevoked =
+            badgeRevokedEvent(newProfileId(), badgeAward1, badgeId, userId).replace("\"version\":2", "\"version\":1")
+        send(BADGE_AWARD_TOPIC, badgeAward1, badgeRevoked)
+        send(BADGE_AWARD_TOPIC, badgeAward1, badBadgeRevoked)
+        send(BADGE_AWARD_TOPIC, badgeAward2, badgeGrantEvent(newProfileId(), badgeAward2, badgeId, userId, 2L))
 
         await().atMost(TIMEOUT).untilAsserted {
             assertThat(badgeOwnership.findActiveAward(userId, badgeAward2)).isNotNull()
+        }
+
+        assertThat(badgeOwnership.findActiveAward(userId, badgeAward1)).isNotNull()
+        assertThat(count("select count(*) from profile_badge_inbox where event_id = :id", badgeRevokeEventId)).isZero()
+        assertThat(
+            jdbc
+                .sql("select count(*) from profile_award_tombstone where award_id = :id")
+                .param("id", badgeAward1)
+                .query(Int::class.java)
+                .single(),
+        ).isZero()
+        assertThat(pollDlts(listOf("$BADGE_AWARD_TOPIC.user-service.dlt"))).isEmpty()
+    }
+
+    @Test
+    fun `when title flag is ON and badge revocation flag is OFF title revocation is applied normally`() {
+        assertListenersRunningOnExistingGroups()
+        assertThat(badgeRevocationEnabled).isFalse()
+
+        val userId = newProfileId()
+        profiles.create(newProfileId(), userId)
+        val titleAward1 = newProfileId()
+        val titleId = newProfileId()
+        send(TITLE_AWARD_TOPIC, titleAward1, titleGrantEvent(newProfileId(), titleAward1, titleId, userId))
+        await().atMost(TIMEOUT).untilAsserted {
+            assertThat(titleOwnership.findActiveAward(userId, titleAward1)).isNotNull()
+        }
+
+        val titleRevokeEventId = newProfileId()
+        val titleAward2 = newProfileId()
+        send(TITLE_AWARD_TOPIC, titleAward1, titleRevokedEvent(titleRevokeEventId, titleAward1, titleId, userId))
+        send(TITLE_AWARD_TOPIC, titleAward2, titleGrantEvent(newProfileId(), titleAward2, titleId, userId))
+
+        await().atMost(TIMEOUT).untilAsserted {
+            assertThat(titleStatus(titleAward1)).isEqualTo("REVOKED")
             assertThat(titleOwnership.findActiveAward(userId, titleAward2)).isNotNull()
         }
 
-        assertRevocationsIgnored(userId, badgeAward1, badgeRevokeEventId, titleAward1, titleRevokeEventId)
+        assertThat(titleOwnership.findActiveAward(userId, titleAward1)).isNull()
+        assertThat(titleVersion(titleAward1)).isEqualTo(2L)
+        assertThat(
+            count("select count(*) from profile_title_inbox where event_id = :id", titleRevokeEventId),
+        ).isEqualTo(1)
+        assertThat(pollDlts(listOf("$TITLE_AWARD_TOPIC.user-service.dlt"))).isEmpty()
     }
 
     private fun assertListenersRunningOnExistingGroups() {
@@ -124,56 +159,6 @@ class AwardConsumerRevocationOffIntegrationTest {
         assertThat(titleContainer.groupId).isEqualTo("user-service-title")
     }
 
-    @Suppress("LongParameterList")
-    private fun sendRevocationsThenGrants(
-        userId: UUID,
-        badgeId: UUID,
-        badgeAward1: UUID,
-        badgeAward2: UUID,
-        badgeRevokeEventId: UUID,
-        titleId: UUID,
-        titleAward1: UUID,
-        titleAward2: UUID,
-        titleRevokeEventId: UUID,
-    ) {
-        val badgeRevoked = badgeRevokedEvent(badgeRevokeEventId, badgeAward1, badgeId, userId)
-        val badBadgeRevoked =
-            badgeRevokedEvent(newProfileId(), badgeAward1, badgeId, userId).replace("\"version\":2", "\"version\":1")
-        send(BADGE_AWARD_TOPIC, badgeAward1, badgeRevoked)
-        send(BADGE_AWARD_TOPIC, badgeAward1, badBadgeRevoked)
-        send(BADGE_AWARD_TOPIC, badgeAward2, badgeGrantEvent(newProfileId(), badgeAward2, badgeId, userId, 2L))
-
-        val titleRevoked = titleRevokedEvent(titleRevokeEventId, titleAward1, titleId, userId)
-        val badTitleRevoked =
-            titleRevokedEvent(newProfileId(), titleAward1, titleId, userId).replace("\"version\":2", "\"version\":1")
-        send(TITLE_AWARD_TOPIC, titleAward1, titleRevoked)
-        send(TITLE_AWARD_TOPIC, titleAward1, badTitleRevoked)
-        send(TITLE_AWARD_TOPIC, titleAward2, titleGrantEvent(newProfileId(), titleAward2, titleId, userId))
-    }
-
-    private fun assertRevocationsIgnored(
-        userId: UUID,
-        badgeAward1: UUID,
-        badgeRevokeEventId: UUID,
-        titleAward1: UUID,
-        titleRevokeEventId: UUID,
-    ) {
-        assertThat(badgeOwnership.findActiveAward(userId, badgeAward1)).isNotNull()
-        assertThat(titleOwnership.findActiveAward(userId, titleAward1)).isNotNull()
-        assertThat(count("select count(*) from profile_badge_inbox where event_id = :id", badgeRevokeEventId)).isZero()
-        assertThat(count("select count(*) from profile_title_inbox where event_id = :id", titleRevokeEventId)).isZero()
-        assertThat(
-            jdbc
-                .sql("select count(*) from profile_award_tombstone where award_id in (:ids)")
-                .param("ids", listOf(badgeAward1, titleAward1))
-                .query(Int::class.java)
-                .single(),
-        ).isZero()
-        assertThat(
-            pollDlts(listOf("$BADGE_AWARD_TOPIC.user-service.dlt", "$TITLE_AWARD_TOPIC.user-service.dlt")),
-        ).isEmpty()
-    }
-
     private fun send(
         topic: String,
         awardId: UUID,
@@ -181,6 +166,22 @@ class AwardConsumerRevocationOffIntegrationTest {
     ) {
         kafka.send(topic, awardId.toString(), body).get(10, TimeUnit.SECONDS)
     }
+
+    private fun titleStatus(awardId: UUID): String? =
+        jdbc
+            .sql("select status from profile_title_ownership where award_id = :awardId")
+            .param("awardId", awardId)
+            .query(String::class.java)
+            .optional()
+            .orElse(null)
+
+    private fun titleVersion(awardId: UUID): Long? =
+        jdbc
+            .sql("select event_version from profile_title_ownership where award_id = :awardId")
+            .param("awardId", awardId)
+            .query(Long::class.java)
+            .optional()
+            .orElse(null)
 
     private fun count(
         sql: String,

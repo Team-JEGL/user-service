@@ -56,12 +56,12 @@ user:
       enabled: ${USER_BADGE_AWARD_CONSUMER_ENABLED:true}
       group: ${USER_BADGE_AWARD_CONSUMER_GROUP:user-service-badge}
       dead-letter-topic: ${USER_BADGE_AWARD_DEAD_LETTER_TOPIC:badge.award.events.user-service.dlt}
-  # Revocation consumer flag for both badge.award.revoked.v1 and title.award.revoked.v1.
-  # Off by default; reuses the existing consumer groups (user-service-badge, user-service-title).
+  # badge.award.revoked.v1 consumer flag (DL-U03). Off by default; reuses the existing user-service-badge group.
   badge-revocation:
     consumer:
       enabled: ${USER_BADGE_REVOCATION_CONSUMER_ENABLED:false}
-  # title.award.events grant consumer (D-V41-45). Off until infrastructure provisions the topic, group and DLT.
+  # title.award.events consumer for both grant and revocation (D-V41-45).
+  # Off until infrastructure provisions the topic, group and DLT.
   title-award:
     consumer:
       enabled: ${USER_TITLE_AWARD_CONSUMER_ENABLED:false}

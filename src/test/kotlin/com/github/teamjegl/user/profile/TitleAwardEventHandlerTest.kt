@@ -144,51 +144,6 @@ class TitleAwardEventHandlerTest {
     }
 
     @Test
-    fun `receive applies title grant and revocation independently according to consumer flags`() {
-        val eventId = newProfileId()
-        val awardId = newProfileId()
-        val titleId = newProfileId()
-        val userId = newProfileId()
-        val grantBody = validTitleGrant(eventId.toString(), awardId.toString(), titleId.toString(), userId.toString())
-        val expectedGrant =
-            TitleAwardGrant(
-                eventId = eventId,
-                awardId = awardId,
-                titleId = titleId,
-                userId = userId,
-                version = 1L,
-                grantedAt = Instant.parse("2026-12-14T08:00:00Z"),
-            )
-        val revocationBody = revocationFixture("valid-operator-revoked")
-        val expectedRevocation =
-            TitleAwardRevocation(
-                eventId = UUID.fromString("01940ba5-6000-7000-8000-000000000001"),
-                awardId = UUID.fromString(FIXTURE_AWARD),
-                titleId = UUID.fromString("01940ba5-5000-7000-8000-000000000003"),
-                userId = UUID.fromString("01940ba5-5000-7000-8000-000000000004"),
-                version = 2L,
-                status = TitleOwnershipStatus.REVOKED,
-                revokedAt = Instant.parse("2026-12-20T00:00:00Z"),
-            )
-
-        val grantOnlyOwnership = mock(TitleOwnership::class.java)
-        val grantOnly =
-            TitleAwardEventHandler(json, grantOnlyOwnership, grantEnabled = true, revocationEnabled = false)
-        grantOnly.receive(FIXTURE_AWARD, revocationBody)
-        verifyNoInteractions(grantOnlyOwnership)
-        grantOnly.receive(awardId.toString(), grantBody)
-        verify(grantOnlyOwnership).recordGrant(expectedGrant)
-
-        val revocationOnlyOwnership = mock(TitleOwnership::class.java)
-        val revocationOnly =
-            TitleAwardEventHandler(json, revocationOnlyOwnership, grantEnabled = false, revocationEnabled = true)
-        revocationOnly.receive(awardId.toString(), grantBody)
-        verifyNoInteractions(revocationOnlyOwnership)
-        revocationOnly.receive(FIXTURE_AWARD, revocationBody)
-        verify(revocationOnlyOwnership).recordRevocation(expectedRevocation)
-    }
-
-    @Test
     fun `appearance role separation and visibility rules isolate badge theme from title style`() {
         val badgeAward = newProfileId()
         val badgeId = newProfileId()

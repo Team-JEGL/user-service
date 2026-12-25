@@ -26,8 +26,9 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Verifies grant-OFF + revocation-ON: badge and title revocation consumers still operate on their existing
- * consumer groups while grant events are ignored without writing ownership rows or sending to DLT.
+ * Verifies badge-grant-OFF + badge-revocation-ON + title-OFF: badge revocation still runs on `user-service-badge`
+ * while badge grants are ignored without writing ownership rows or sending to DLT, and the `user-service-title`
+ * listener stays stopped so no title events are consumed or committed.
  */
 @SpringBootTest(
     classes = [UserServiceApplication::class],
@@ -76,54 +77,57 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
     private lateinit var decoder: JwtDecoder
 
     @Test
-    fun `when grant flags are OFF and revocation flag is ON revocations run and grants are ignored`() {
-        assertListenersRunningOnExistingGroups()
+    fun `when badge grant is OFF badge revocation is ON and title is OFF only badge revocation runs`() {
+        assertListenerStates()
 
         val seeded = seedOwnedAwards()
         val skippedBadgeGrantEventId = newProfileId()
         val skippedBadgeAwardId = newProfileId()
         val skippedTitleGrantEventId = newProfileId()
         val skippedTitleAwardId = newProfileId()
+        val skippedTitleRevokeEventId = newProfileId()
 
-        // Send valid and malformed grants first, then revocations to prove consumer progressed past grants.
-        sendGrantsThenRevocations(
+        sendEvents(
             seeded,
             skippedBadgeGrantEventId,
             skippedBadgeAwardId,
             skippedTitleGrantEventId,
             skippedTitleAwardId,
+            skippedTitleRevokeEventId,
         )
 
         await().atMost(TIMEOUT).untilAsserted {
             assertThat(badgeStatus(seeded.badgeAwardId)).isEqualTo("REVOKED")
-            assertThat(titleStatus(seeded.titleAwardId)).isEqualTo("REVOKED")
         }
 
-        assertGrantsIgnoredAndRevocationsApplied(
+        assertOnlyBadgeRevocationApplied(
             seeded,
             skippedBadgeGrantEventId,
             skippedBadgeAwardId,
             skippedTitleGrantEventId,
             skippedTitleAwardId,
+            skippedTitleRevokeEventId,
         )
     }
 
-    private fun assertListenersRunningOnExistingGroups() {
+    private fun assertListenerStates() {
         val badgeContainer = requireNotNull(listenerRegistry.getListenerContainer(BADGE_AWARD_LISTENER_ID))
         val titleContainer = requireNotNull(listenerRegistry.getListenerContainer(TITLE_AWARD_LISTENER_ID))
         assertThat(badgeContainer.isRunning).isTrue()
         assertThat(badgeContainer.groupId).isEqualTo("user-service-badge")
-        assertThat(titleContainer.isRunning).isTrue()
-        assertThat(titleContainer.groupId).isEqualTo("user-service-title")
+        assertThat(titleContainer.isRunning).isFalse()
     }
 
-    private fun sendGrantsThenRevocations(
+    @Suppress("LongParameterList")
+    private fun sendEvents(
         seeded: SeededAwards,
         skippedBadgeGrantEventId: UUID,
         skippedBadgeAwardId: UUID,
         skippedTitleGrantEventId: UUID,
         skippedTitleAwardId: UUID,
+        skippedTitleRevokeEventId: UUID,
     ) {
+        // Send valid and malformed badge grants first, then badge revocation to prove consumer progressed past grants.
         val badgeGrant = badgeGrantEvent(skippedBadgeGrantEventId, skippedBadgeAwardId, seeded.badgeId, seeded.userId)
         val badBadgeGrant =
             badgeGrantEvent(newProfileId(), skippedBadgeAwardId, seeded.badgeId, seeded.userId)
@@ -136,35 +140,49 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
             badgeRevokedEvent(newProfileId(), seeded.badgeAwardId, seeded.badgeId, seeded.userId),
         )
 
-        val titleGrant = titleGrantEvent(skippedTitleGrantEventId, skippedTitleAwardId, seeded.titleId, seeded.userId)
-        val badTitleGrant =
-            titleGrantEvent(newProfileId(), skippedTitleAwardId, seeded.titleId, seeded.userId)
-                .replace("\"version\":1", "\"version\":0")
-        send(TITLE_AWARD_TOPIC, skippedTitleAwardId, titleGrant)
-        send(TITLE_AWARD_TOPIC, skippedTitleAwardId, badTitleGrant)
+        // Title listener is stopped, so title grants, revocations and malformed records must remain untouched.
+        send(
+            TITLE_AWARD_TOPIC,
+            skippedTitleAwardId,
+            titleGrantEvent(skippedTitleGrantEventId, skippedTitleAwardId, seeded.titleId, seeded.userId),
+        )
         send(
             TITLE_AWARD_TOPIC,
             seeded.titleAwardId,
-            titleRevokedEvent(newProfileId(), seeded.titleAwardId, seeded.titleId, seeded.userId),
+            titleRevokedEvent(skippedTitleRevokeEventId, seeded.titleAwardId, seeded.titleId, seeded.userId),
         )
+        send(TITLE_AWARD_TOPIC, newProfileId(), "{not-json")
     }
 
-    private fun assertGrantsIgnoredAndRevocationsApplied(
+    @Suppress("LongParameterList")
+    private fun assertOnlyBadgeRevocationApplied(
         seeded: SeededAwards,
         skippedBadgeGrantEventId: UUID,
         skippedBadgeAwardId: UUID,
         skippedTitleGrantEventId: UUID,
         skippedTitleAwardId: UUID,
+        skippedTitleRevokeEventId: UUID,
     ) {
         assertThat(badgeOwnership.findActiveAward(seeded.userId, seeded.badgeAwardId)).isNull()
-        assertThat(titleOwnership.findActiveAward(seeded.userId, seeded.titleAwardId)).isNull()
         assertThat(badgeStatus(skippedBadgeAwardId)).isNull()
-        assertThat(titleStatus(skippedTitleAwardId)).isNull()
         assertThat(
             count("select count(*) from profile_badge_inbox where event_id = :id", skippedBadgeGrantEventId),
         ).isZero()
+
+        assertThat(titleOwnership.findActiveAward(seeded.userId, seeded.titleAwardId)).isNotNull()
+        assertThat(titleStatus(skippedTitleAwardId)).isNull()
         assertThat(
             count("select count(*) from profile_title_inbox where event_id = :id", skippedTitleGrantEventId),
+        ).isZero()
+        assertThat(
+            count("select count(*) from profile_title_inbox where event_id = :id", skippedTitleRevokeEventId),
+        ).isZero()
+        assertThat(
+            jdbc
+                .sql("select count(*) from profile_award_tombstone where award_id = :id")
+                .param("id", seeded.titleAwardId)
+                .query(Int::class.java)
+                .single(),
         ).isZero()
         assertThat(
             pollDlts(listOf("$BADGE_AWARD_TOPIC.user-service.dlt", "$TITLE_AWARD_TOPIC.user-service.dlt")),

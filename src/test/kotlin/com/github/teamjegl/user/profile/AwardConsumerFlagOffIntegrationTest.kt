@@ -24,7 +24,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** Verifies neither badge nor title award events are consumed when their consumer flags are OFF. */
+/** Verifies neither badge nor title award events are consumed when grant and revocation flags are all OFF. */
 @SpringBootTest(
     classes = [UserServiceApplication::class],
     properties = [
@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit
         "user.profile.retry-interval=PT1M",
         "user.profile.retry-attempts=2",
         "user.badge-award.consumer.enabled=false",
+        "user.badge-revocation.consumer.enabled=false",
         "user.title-award.consumer.enabled=false",
         "storage.profile-images.endpoint=http://127.0.0.1:9",
         "storage.profile-images.region=us-east-1",
@@ -78,13 +79,21 @@ class AwardConsumerFlagOffIntegrationTest {
         assertThat(titleContainer.isRunning).isFalse()
 
         val seeded = seedOwnedAwards()
+        val badgeGrantEventId = newProfileId()
+        val skippedBadgeAwardId = newProfileId()
         val badgeRevokeEventId = newProfileId()
+        val titleGrantEventId = newProfileId()
+        val skippedTitleAwardId = newProfileId()
         val titleRevokeEventId = newProfileId()
+        val badgeGrantBody = badgeGrantEvent(badgeGrantEventId, skippedBadgeAwardId, seeded.badgeId, seeded.userId)
         val badgeRevokeBody = badgeRevokedEvent(badgeRevokeEventId, seeded.badgeAwardId, seeded.badgeId, seeded.userId)
+        val titleGrantBody = titleGrantEvent(titleGrantEventId, skippedTitleAwardId, seeded.titleId, seeded.userId)
         val titleRevokeBody = titleRevokedEvent(titleRevokeEventId, seeded.titleAwardId, seeded.titleId, seeded.userId)
 
+        kafka.send(BADGE_AWARD_TOPIC, skippedBadgeAwardId.toString(), badgeGrantBody).get(10, TimeUnit.SECONDS)
         kafka.send(BADGE_AWARD_TOPIC, seeded.badgeAwardId.toString(), badgeRevokeBody).get(10, TimeUnit.SECONDS)
         kafka.send(BADGE_AWARD_TOPIC, newProfileId().toString(), "{not-json").get(10, TimeUnit.SECONDS)
+        kafka.send(TITLE_AWARD_TOPIC, skippedTitleAwardId.toString(), titleGrantBody).get(10, TimeUnit.SECONDS)
         kafka.send(TITLE_AWARD_TOPIC, seeded.titleAwardId.toString(), titleRevokeBody).get(10, TimeUnit.SECONDS)
         kafka.send(TITLE_AWARD_TOPIC, newProfileId().toString(), "{not-json").get(10, TimeUnit.SECONDS)
 
@@ -97,8 +106,12 @@ class AwardConsumerFlagOffIntegrationTest {
             )
         assertThat(dltRecords).isEmpty()
         assertThat(badgeOwnership.findActiveAward(seeded.userId, seeded.badgeAwardId)).isNotNull()
+        assertThat(badgeOwnership.findActiveAward(seeded.userId, skippedBadgeAwardId)).isNull()
         assertThat(titleOwnership.findActiveAward(seeded.userId, seeded.titleAwardId)).isNotNull()
+        assertThat(titleOwnership.findActiveAward(seeded.userId, skippedTitleAwardId)).isNull()
+        assertThat(count("select count(*) from profile_badge_inbox where event_id = :id", badgeGrantEventId)).isZero()
         assertThat(count("select count(*) from profile_badge_inbox where event_id = :id", badgeRevokeEventId)).isZero()
+        assertThat(count("select count(*) from profile_title_inbox where event_id = :id", titleGrantEventId)).isZero()
         assertThat(count("select count(*) from profile_title_inbox where event_id = :id", titleRevokeEventId)).isZero()
         assertThat(
             jdbc
@@ -179,6 +192,36 @@ class AwardConsumerFlagOffIntegrationTest {
             .query(Int::class.java)
             .single()
 
+    private fun badgeGrantEvent(
+        eventId: UUID,
+        awardId: UUID,
+        badgeId: UUID,
+        userId: UUID,
+    ): String =
+        """
+        {
+          "specversion":"1.0",
+          "id":"$eventId",
+          "source":"/badge-service",
+          "type":"badge.award.granted.v1",
+          "subject":"award/$awardId",
+          "time":"2026-12-14T08:00:00Z",
+          "datacontenttype":"application/json",
+          "dataschema":"urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+          "partitionkey":"$awardId",
+          "data":{
+            "awardId":"$awardId",
+            "badgeId":"$badgeId",
+            "userId":"$userId",
+            "tier":null,
+            "badgeVisibility":"PUBLIC",
+            "awardSequence":1,
+            "source":{"type":"ADMIN_GRANT","id":"${newProfileId()}"},
+            "grantedAt":"2026-12-14T08:00:00Z"
+          }
+        }
+        """.trimIndent()
+
     private fun badgeRevokedEvent(
         eventId: UUID,
         awardId: UUID,
@@ -204,6 +247,33 @@ class AwardConsumerFlagOffIntegrationTest {
             "revocationId":"${newProfileId()}",
             "reasonCode":"OPERATOR_REVOKED",
             "revokedAt":"2026-12-20T00:00:00Z"
+          }
+        }
+        """.trimIndent()
+
+    private fun titleGrantEvent(
+        eventId: UUID,
+        awardId: UUID,
+        titleId: UUID,
+        userId: UUID,
+    ): String =
+        """
+        {
+          "specversion":"1.0",
+          "id":"$eventId",
+          "source":"/reward-service",
+          "type":"title.award.granted.v1",
+          "subject":"title-award/$awardId",
+          "time":"2026-12-14T08:00:00Z",
+          "datacontenttype":"application/json",
+          "dataschema":"urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
+          "partitionkey":"$awardId",
+          "data":{
+            "awardId":"$awardId",
+            "titleId":"$titleId",
+            "userId":"$userId",
+            "version":1,
+            "grantedAt":"2026-12-14T08:00:00Z"
           }
         }
         """.trimIndent()

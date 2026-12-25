@@ -50,14 +50,18 @@ user:
       client-key: ${USER_SOCIAL_CLIENT_KEY:}
       timeout: ${USER_SOCIAL_RELATION_TIMEOUT:PT0.5S}
       max-concurrent: ${USER_SOCIAL_RELATION_MAX_CONCURRENT:32}
-  # badge.award.events consumer (granted + revoked, D-V41-59). On by default because badge.award.events is already
-  # active for grants and U03 must consume revocations before reward-service enables publishing (DL-R02).
+  # badge.award.events grant consumer (D-V41-59). On by default, matching main before DL-U03.
   badge-award:
     consumer:
       enabled: ${USER_BADGE_AWARD_CONSUMER_ENABLED:true}
       group: ${USER_BADGE_AWARD_CONSUMER_GROUP:user-service-badge}
       dead-letter-topic: ${USER_BADGE_AWARD_DEAD_LETTER_TOPIC:badge.award.events.user-service.dlt}
-  # title.award.events consumer (D-V41-45). Off until infrastructure provisions the topic, group and DLT.
+  # Revocation consumer flag for both badge.award.revoked.v1 and title.award.revoked.v1.
+  # Off by default; reuses the existing consumer groups (user-service-badge, user-service-title).
+  badge-revocation:
+    consumer:
+      enabled: ${USER_BADGE_REVOCATION_CONSUMER_ENABLED:false}
+  # title.award.events grant consumer (D-V41-45). Off until infrastructure provisions the topic, group and DLT.
   title-award:
     consumer:
       enabled: ${USER_TITLE_AWARD_CONSUMER_ENABLED:false}

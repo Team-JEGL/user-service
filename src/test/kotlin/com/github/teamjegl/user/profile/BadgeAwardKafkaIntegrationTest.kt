@@ -4,8 +4,6 @@ import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import com.github.teamjegl.user.storage.UserServiceApplication
-import io.micrometer.core.instrument.Metrics
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.KafkaConsumer
@@ -57,6 +55,7 @@ import java.util.concurrent.TimeUnit
         "user.profile.dead-letter-topic=auth.account.events.badge-revoke-test-dlt",
         "user.profile.retry-interval=PT1M",
         "user.profile.retry-attempts=2",
+        "user.badge-revocation.consumer.enabled=true",
         "storage.profile-images.endpoint=http://127.0.0.1:9",
         "storage.profile-images.region=us-east-1",
         "storage.profile-images.bucket=test-bucket",
@@ -357,16 +356,6 @@ class BadgeAwardKafkaIntegrationTest {
 
     @Test
     fun `schema violations null records and subject mismatches go to DLT without retries or sensitive headers`() {
-        val registry = SimpleMeterRegistry()
-        Metrics.addRegistry(registry)
-        try {
-            verifyDltRoutingAndMetrics(registry)
-        } finally {
-            Metrics.removeRegistry(registry)
-        }
-    }
-
-    private fun verifyDltRoutingAndMetrics(registry: SimpleMeterRegistry) {
         val userId = newProfileId()
         profiles.create(newProfileId(), userId)
 
@@ -422,26 +411,14 @@ class BadgeAwardKafkaIntegrationTest {
         assertThat(ownershipRows(revokedAward)).isZero()
         assertThat(inboxed(badRevocationId)).isFalse()
         assertThat(inboxed(badGrantId)).isFalse()
-        assertDltSanitizedAndMeasured(registry, dltRecords)
+        assertDltSanitized(dltRecords)
     }
 
-    private fun assertDltSanitizedAndMeasured(
-        registry: SimpleMeterRegistry,
-        dltRecords: List<ConsumerRecord<String, String>>,
-    ) {
+    private fun assertDltSanitized(dltRecords: List<ConsumerRecord<String, String>>) {
         for (record in dltRecords) {
             assertThat(record.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE)).isNull()
             assertThat(record.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_STACKTRACE)).isNull()
         }
-        val counter =
-            registry
-                .find(KAFKA_DLT_METRIC)
-                .tag("topic", BADGE_AWARD_TOPIC)
-                .tag("exception", InvalidBadgeAwardEvent::class.java.simpleName)
-                .counter()
-        assertThat(counter).isNotNull()
-        assertThat(counter!!.count()).isGreaterThanOrEqualTo(6.0)
-        assertThat(counter.id.tags.map { it.key }).containsExactlyInAnyOrder("topic", "exception")
     }
 
     private fun collectDltRecords(

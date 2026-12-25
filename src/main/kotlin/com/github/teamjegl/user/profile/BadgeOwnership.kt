@@ -1,6 +1,7 @@
 package com.github.teamjegl.user.profile
 
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.annotation.KafkaListener
 import org.springframework.kafka.support.KafkaHeaders
@@ -88,21 +89,29 @@ data class OwnedBadgeAward(
 
 /**
  * Validates and applies `badge.award.granted.v1` and `badge.award.revoked.v1` events
- * (common-contracts 1.7.0) into the local ownership Read Model. Enabled by default so
- * revocations are handled before reward-service turns on publishing (DL-R02); can be paused
- * cleanly via `user.badge-award.consumer.enabled=false`.
- * Invalid envelopes and null-value records are not retried and go to the badge DLT.
+ * (common-contracts 1.7.0) into the local ownership Read Model on the existing
+ * `user-service-badge` consumer group. Grant consumption is controlled by
+ * `user.badge-award.consumer.enabled` (default true) and revocation consumption by
+ * `user.badge-revocation.consumer.enabled` (default false). The listener starts whenever
+ * either flag is enabled; invalid envelopes and null-value records are not retried and go
+ * to the badge DLT.
  */
 @Component
 class BadgeAwardConsumer(
     private val json: JsonMapper,
     private val ownership: BadgeOwnership,
+    @Value("\${user.badge-award.consumer.enabled:true}")
+    private val grantEnabled: Boolean = true,
+    @Value("\${user.badge-revocation.consumer.enabled:false}")
+    private val revocationEnabled: Boolean = false,
 ) {
     @KafkaListener(
         id = BADGE_AWARD_LISTENER_ID,
         topics = [BADGE_AWARD_TOPIC],
         groupId = "\${user.badge-award.consumer.group:user-service-badge}",
-        autoStartup = "\${user.badge-award.consumer.enabled:true}",
+        autoStartup =
+            "#{\${user.badge-award.consumer.enabled:true} or " +
+                "\${user.badge-revocation.consumer.enabled:false}}",
     )
     fun receive(
         @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) key: String?,
@@ -110,18 +119,28 @@ class BadgeAwardConsumer(
     ) {
         // Revocation is its own event type, so a null-value record is never a revocation.
         if (body == null) invalidEvent("Null badge award record")
-        handle(key, body)
+        handle(key, body, allowGrant = grantEnabled, allowRevocation = revocationEnabled)
     }
 
     fun handle(
         key: String?,
         body: String,
+        allowGrant: Boolean = true,
+        allowRevocation: Boolean = true,
     ): Boolean {
         val event = BadgeAwardParser.parseEvent(json, body)
         return when (event.path("type").asString("")) {
-            BADGE_AWARD_GRANTED -> ownership.recordGrant(BadgeAwardParser.parseGrant(event, key))
-            BADGE_AWARD_REVOKED -> ownership.recordRevocation(BadgeAwardParser.parseRevocation(event, key))
-            else -> false
+            BADGE_AWARD_GRANTED -> {
+                allowGrant && ownership.recordGrant(BadgeAwardParser.parseGrant(event, key))
+            }
+
+            BADGE_AWARD_REVOKED -> {
+                allowRevocation && ownership.recordRevocation(BadgeAwardParser.parseRevocation(event, key))
+            }
+
+            else -> {
+                false
+            }
         }
     }
 }

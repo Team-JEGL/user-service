@@ -1,6 +1,7 @@
 package com.github.teamjegl.user.profile
 
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.annotation.KafkaListener
 import org.springframework.kafka.support.KafkaHeaders
@@ -74,21 +75,29 @@ data class OwnedTitleAward(
 
 /**
  * Validates and applies `title.award.granted.v1` and `title.award.revoked.v1` events
- * (common-contracts 1.6.0) into the local ownership Read Model. The Kafka listener stays stopped unless
- * `user.title-award.consumer.enabled` is true, because the topic, consumer group and DLT are provisioned
- * separately by infrastructure.
- * Invalid envelopes and null-value records are not retried and go to the title DLT.
+ * (common-contracts 1.6.0) into the local ownership Read Model on the existing
+ * `user-service-title` consumer group. Grant consumption is controlled by
+ * `user.title-award.consumer.enabled` (default false) and revocation consumption by
+ * `user.badge-revocation.consumer.enabled` (default false). The Kafka listener stays stopped
+ * when both flags are false; invalid envelopes and null-value records are not retried and go
+ * to the title DLT.
  */
 @Component
 class TitleAwardEventHandler(
     private val json: JsonMapper,
     private val ownership: TitleOwnership,
+    @Value("\${user.title-award.consumer.enabled:false}")
+    private val grantEnabled: Boolean = true,
+    @Value("\${user.badge-revocation.consumer.enabled:false}")
+    private val revocationEnabled: Boolean = false,
 ) {
     @KafkaListener(
         id = TITLE_AWARD_LISTENER_ID,
         topics = [TITLE_AWARD_TOPIC],
         groupId = "\${user.title-award.consumer.group:user-service-title}",
-        autoStartup = "\${user.title-award.consumer.enabled:false}",
+        autoStartup =
+            "#{\${user.title-award.consumer.enabled:false} or " +
+                "\${user.badge-revocation.consumer.enabled:false}}",
     )
     fun receive(
         @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) key: String?,
@@ -96,18 +105,28 @@ class TitleAwardEventHandler(
     ) {
         // Revocation is its own event type, so a null-value record is never a revocation.
         if (body == null) invalidTitleEvent("Null title award record")
-        handle(key, body)
+        handle(key, body, allowGrant = grantEnabled, allowRevocation = revocationEnabled)
     }
 
     fun handle(
         key: String?,
         body: String,
+        allowGrant: Boolean = true,
+        allowRevocation: Boolean = true,
     ): Boolean {
         val event = parseEvent(body)
         return when (event.path("type").asString("")) {
-            TITLE_AWARD_GRANTED -> ownership.recordGrant(parseGrant(event, key))
-            TITLE_AWARD_REVOKED -> ownership.recordRevocation(parseRevocation(event, key))
-            else -> false
+            TITLE_AWARD_GRANTED -> {
+                allowGrant && ownership.recordGrant(parseGrant(event, key))
+            }
+
+            TITLE_AWARD_REVOKED -> {
+                allowRevocation && ownership.recordRevocation(parseRevocation(event, key))
+            }
+
+            else -> {
+                false
+            }
         }
     }
 

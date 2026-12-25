@@ -167,6 +167,80 @@ class BadgeAwardConsumerTest {
     }
 
     @Test
+    fun `receive applies grant and revocation independently according to consumer flags`() {
+        val (grant, grantBody) = adminGrantFixture()
+        val revocationBody = revocationFixture("valid-operator-revoked")
+        val revocation = expectedFixtureRevocation(BadgeOwnershipStatus.REVOKED)
+
+        val grantOnlyOwnership = mock(BadgeOwnership::class.java)
+        val grantOnly = BadgeAwardConsumer(json, grantOnlyOwnership, grantEnabled = true, revocationEnabled = false)
+        grantOnly.receive(FIXTURE_AWARD, revocationBody)
+        verifyNoInteractions(grantOnlyOwnership)
+        grantOnly.receive(grant.awardId.toString(), grantBody)
+        verify(grantOnlyOwnership).recordGrant(grant)
+
+        val revocationOnlyOwnership = mock(BadgeOwnership::class.java)
+        val revocationOnly =
+            BadgeAwardConsumer(json, revocationOnlyOwnership, grantEnabled = false, revocationEnabled = true)
+        revocationOnly.receive(grant.awardId.toString(), grantBody)
+        verifyNoInteractions(revocationOnlyOwnership)
+        revocationOnly.receive(FIXTURE_AWARD, revocationBody)
+        verify(revocationOnlyOwnership).recordRevocation(revocation)
+    }
+
+    private fun expectedFixtureRevocation(status: BadgeOwnershipStatus): BadgeAwardRevocation =
+        BadgeAwardRevocation(
+            eventId = UUID.fromString("01940ba5-6000-7000-8000-000000000001"),
+            awardId = UUID.fromString(FIXTURE_AWARD),
+            badgeId = UUID.fromString("01940ba5-5000-7000-8000-000000000003"),
+            userId = UUID.fromString("01940ba5-5000-7000-8000-000000000004"),
+            version = 2L,
+            status = status,
+            revokedAt = Instant.parse("2026-12-20T00:00:00Z"),
+        )
+
+    private fun adminGrantFixture(): Pair<BadgeAwardGrant, String> {
+        val grant =
+            BadgeAwardGrant(
+                eventId = newProfileId(),
+                awardId = newProfileId(),
+                badgeId = newProfileId(),
+                userId = newProfileId(),
+                tier = null,
+                visibility = BadgeOwnershipVisibility.PUBLIC,
+                awardSequence = 1L,
+                sourceType = "ADMIN_GRANT",
+                sourceId = newProfileId(),
+                grantedAt = Instant.parse("2026-12-14T08:00:00Z"),
+            )
+        val body =
+            """
+            {
+              "specversion":"1.0",
+              "id":"${grant.eventId}",
+              "source":"/badge-service",
+              "type":"badge.award.granted.v1",
+              "subject":"award/${grant.awardId}",
+              "time":"2026-12-14T08:00:00Z",
+              "datacontenttype":"application/json",
+              "dataschema":"urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+              "partitionkey":"${grant.awardId}",
+              "data":{
+                "awardId":"${grant.awardId}",
+                "badgeId":"${grant.badgeId}",
+                "userId":"${grant.userId}",
+                "tier":null,
+                "badgeVisibility":"PUBLIC",
+                "awardSequence":1,
+                "source":{"type":"ADMIN_GRANT","id":"${grant.sourceId}"},
+                "grantedAt":"2026-12-14T08:00:00Z"
+              }
+            }
+            """.trimIndent()
+        return grant to body
+    }
+
+    @Test
     fun `equipment visibility helper hides hidden badges from non-owners`() {
         val publicSlot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.PUBLIC)
         val hiddenSlot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.HIDDEN)

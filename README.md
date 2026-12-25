@@ -238,39 +238,44 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
 
 ## 배지·칭호 지급·회수 이벤트 consumer 배포와 롤백
 
-`badge.award.events` consumer(그룹 `user-service-badge`)는 `badge.award.granted.v1`과
-`badge.award.revoked.v1`(common-contracts 1.7.0)을 처리하며, 기본값은 켜져 있다
-(`USER_BADGE_AWARD_CONSUMER_ENABLED=true`). `badge.award.events`는 기존 배지 지급 소비로 이미
-활성화된 토픽이고, DL-U03 회수 소비자는 DL-R02(`reward-service`) 회수 발행 flag ON보다 먼저
-배포·활성화돼야 이전 버전이 회수 이벤트를 무시·커밋해 유실하는 사고를 막는다.
-운영 환경에서 consumer flag(`USER_BADGE_AWARD_CONSUMER_ENABLED`, `USER_TITLE_AWARD_CONSUMER_ENABLED`)를
+지급 소비와 회수 소비는 별도 flag로 제어하며, 새 Kafka consumer group을 만들지 않고 기존 그룹을
+그대로 사용한다(`badge.award.events` → `user-service-badge`, `title.award.events` → `user-service-title`).
+기존 그룹을 재사용하므로 새 그룹 ACL은 필요 없다.
+
+- `USER_BADGE_AWARD_CONSUMER_ENABLED`(기본 `true`): `badge.award.events`의 지급(`badge.award.granted.v1`) 소비만 제어한다.
+- `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`): `title.award.events`의 지급(`title.award.granted.v1`) 소비만 제어한다.
+- `USER_BADGE_REVOCATION_CONSUMER_ENABLED`(기본 `false`): 회수(`badge.award.revoked.v1`, `title.award.revoked.v1`) 소비만 제어한다.
+
+회수 flag를 꺼도 지급 소비는 계속되며, 반대로 지급 flag를 꺼도 회수 flag가 켜져 있으면 회수는 동작한다.
+두 flag가 모두 꺼진 토픽의 리스너는 기동하지 않는다(`autoStartup=false`). 운영 환경에서 consumer flag를
 변경할 때는 사용자 승인이 필요하다.
 
-- 배지 배포: V15~V17 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만
-  `reward-service`의 배지 회수 발행 flag를 켠다.
-- 배지 롤백: 먼저 `reward-service`의 회수 발행 flag를 끄고(또는 `USER_BADGE_AWARD_CONSUMER_ENABLED=false`로
-  소비자를 멈춘 뒤) 이전 버전으로 되돌린다. V15(`event_version default 1`)와 V16(`badge_id` nullable)은
-  이전 버전과 호환된다.
-- 실패·지표·비노출: 스키마·계약 위반 메시지는 재시도 없이 각 토픽의 `.user-service.dlt`로 전달하고
-  DLT 헤더에서 예외 메시지·스택트레이스를 제외한다. 오류 지표 `user.kafka.consumer.dlt`는 `topic`과
-  `exception` 라벨만 기록하며, 회수 로그·오류 응답·지표에는 배지·칭호 코드, 조건, 공개 여부를 넣지 않는다.
-
-`title.award.events` consumer(그룹 `user-service-title`)는 `title.award.granted.v1`과
-`title.award.revoked.v1`을 처리하며, 기본값은 꺼져 있다(`USER_TITLE_AWARD_CONSUMER_ENABLED=false`).
-회수를 처리하지 못하는 이전 버전은 `title.award.revoked.v1`을 inbox에 기록하지 않고 ack하므로,
-그 인스턴스가 받은 회수 이벤트는 유실된다.
-
-- 칭호 배포: V12 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤에만 consumer를 켠다.
-  교체 중에는 이전 버전과 새 버전이 섞이므로 consumer를 켜지 않는다.
-- 칭호 롤백: consumer를 먼저 끄고(모든 인스턴스에서 리스너 정지를 확인), 그다음 이전 버전으로 되돌린다.
-  V12 컬럼은 null을 허용하는 추가 컬럼이라 이전 버전과 함께 남겨 두어도 된다.
+- rebalance 및 오프셋 주의: 각 토픽은 기존 단일 리스너와 기존 그룹(`user-service-badge`, `user-service-title`)을
+  유지하므로 `user-service-badge`가 다른 토픽(`title.award.events`)을 함께 구독해 발생하는 교차 토픽
+  rebalance는 없다. 다만 flag 전환을 위한 롤링 재시작 중에는 각 그룹에서 일반 consumer group rebalance가
+  일시적으로 발생할 수 있으며, `USER_BADGE_REVOCATION_CONSUMER_ENABLED=true`를 켜면 `title.award.events`
+  리스너(`user-service-title`)도 함께 기동하므로 브로커에 `title.award.events` 토픽과 선언된 ACL이 준비되어
+  있어야 한다. 또한 지급 flag가 켜진 상태에서 회수 flag를 끄면 같은 그룹이 지급 소비를 계속하면서 회수 레코드는
+  적용하지 않고 오프셋을 커밋한다.
+- 배포: V15~V17(배지)·V12(칭호) 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤,
+  `USER_BADGE_REVOCATION_CONSUMER_ENABLED=true`로 모든 인스턴스의 회수 소비를 켠 다음 `reward-service`의
+  회수 발행 flag(DL-R02 등)를 켠다. 칭호 지급 소비는 토픽·그룹·DLT 준비 후 `USER_TITLE_AWARD_CONSUMER_ENABLED=true`로
+  별도 활성화한다.
+- 롤백: 회수 처리를 중단할 때는 `USER_BADGE_REVOCATION_CONSUMER_ENABLED=false`로 **회수 flag만 끈다**.
+  배지 지급 소비(`USER_BADGE_AWARD_CONSUMER_ENABLED=true`)는 중단 없이 계속된다. 코드 자체를 이전 버전으로
+  되돌려야 하면 `reward-service` 회수 발행 flag와 `USER_BADGE_REVOCATION_CONSUMER_ENABLED`를 먼저 끈 뒤
+  롤백한다. V12·V15(`event_version default 1`)·V16(`badge_id` nullable)은 이전 버전과 호환된다.
+- 실패·비노출: 스키마·계약 위반 메시지는 재시도 없이 각 토픽의 `.user-service.dlt`로 전달하고
+  DLT 헤더에서 예외 메시지·스택트레이스를 제외한다. 회수 로그·오류 응답·DLT 헤더에는 배지·칭호 코드,
+  조건, 공개 여부를 넣지 않는다.
 
 | 환경 변수 | 설명 |
 | --- | --- |
-| `USER_BADGE_AWARD_CONSUMER_ENABLED` | `badge.award.events` 소비자 활성화(기본 `true`, 운영 변경 시 사용자 승인 필요) |
+| `USER_BADGE_AWARD_CONSUMER_ENABLED` | `badge.award.events` 지급 소비 활성화(기본 `true`, 운영 변경 시 사용자 승인 필요) |
+| `USER_BADGE_REVOCATION_CONSUMER_ENABLED` | 배지·칭호 회수 소비 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
 | `USER_BADGE_AWARD_CONSUMER_GROUP` | 기본 `user-service-badge` |
 | `USER_BADGE_AWARD_DEAD_LETTER_TOPIC` | 기본 `badge.award.events.user-service.dlt` |
-| `USER_TITLE_AWARD_CONSUMER_ENABLED` | `title.award.events` 소비자 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
+| `USER_TITLE_AWARD_CONSUMER_ENABLED` | `title.award.events` 지급 소비 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
 | `USER_TITLE_AWARD_CONSUMER_GROUP` | 기본 `user-service-title` |
 | `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` | 기본 `title.award.events.user-service.dlt` |
 

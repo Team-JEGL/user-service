@@ -22,6 +22,7 @@ import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.patch
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
@@ -340,10 +341,20 @@ class TitleAwardKafkaIntegrationTest {
         ).isEqualTo(awardId)
         val etag = profiles.get(userId).etag()
 
+        val viewerId = newProfileId()
+        profiles.create(newProfileId(), viewerId)
+        val viewerToken = "title-revoked-viewer-$viewerId"
+        stubToken(viewerToken, viewerId, "user.profile.public:read")
+
         send(awardId, revokedEvent(newProfileId(), awardId, titleId, userId))
         await().atMost(TIMEOUT).untilAsserted { assertThat(status(awardId)).isEqualTo("REVOKED") }
         assertThat(profiles.get(userId).equipment.equippedTitle).isNull()
         assertThat(profiles.get(userId).etag()).isNotEqualTo(etag)
+        mvc.get("$PROFILE_COLLECTION/$userId") { header(HttpHeaders.AUTHORIZATION, "Bearer $viewerToken") }.andExpect {
+            status { isOk() }
+            jsonPath("$.equipment.equippedTitle") { isEmpty() }
+            jsonPath("$.appearance.titleStyleAwardId") { isEmpty() }
+        }
 
         // Re-granting the same title to the same user comes with a new award id and is owned normally.
         val newAwardId = newProfileId()
@@ -484,6 +495,7 @@ class TitleAwardKafkaIntegrationTest {
     private fun stubToken(
         token: String,
         userId: UUID,
+        scope: String = "user.profile:read user.profile:write",
     ) {
         val now = Instant.now()
         `when`(decoder.decode(token)).thenReturn(
@@ -495,7 +507,7 @@ class TitleAwardKafkaIntegrationTest {
                 mapOf(
                     "sub" to userId.toString(),
                     "aud" to listOf("user-service"),
-                    "scope" to "user.profile:read user.profile:write",
+                    "scope" to scope,
                 ),
             ),
         )

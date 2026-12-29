@@ -51,7 +51,9 @@ echo 'a: 1' | tee src/main/resources/application.yml >"$work/jar/BOOT-INF/classe
 echo 'Start-Class: Test' >"$work/jar/META-INF/MANIFEST.MF"
 : >"$work/jar/META-INF/BOOT.SF"
 touch build/libs/user-service-0.1.0-SNAPSHOT-plain.jar
-(cd "$work/jar" && zip -qr "$work/repo/build/libs/user-service-0.1.0-SNAPSHOT.jar" .)
+jar=$work/repo/build/libs/user-service-0.1.0-SNAPSHOT.jar
+repack() { (cd "$work/jar" && zip -qr "$jar" .); }
+repack
 git init -q
 git add src
 git commit -qm fixture
@@ -69,8 +71,25 @@ package BREAK_GREP='-Fxq META-INF/BOOT.SF'
 expect 'an error in the marker check fails' 1 'release-package:'
 package BREAK_LS='-A'
 expect 'an unreadable output directory fails' 2 ''
+# Keep a class in the archive so extraction succeeds even without the resource.
+: >"$work/jar/BOOT-INF/classes/Test.class"
+repack
+zip -qd "$jar" BOOT-INF/classes/application.yml
+package
+expect 'a missing resource fails' 1 'packaged resources differ'
+echo 'a: 2' >"$work/jar/BOOT-INF/classes/application.yml"
+repack
+package
+expect 'a changed resource fails' 1 'packaged resource differs'
+cp src/main/resources/application.yml "$work/jar/BOOT-INF/classes/"
+echo 'Manifest-Version: 1.0' >"$work/jar/META-INF/MANIFEST.MF"
+repack
+package
+expect 'a missing Start-Class fails' 1 'not an executable Spring Boot JAR'
+echo 'Start-Class: Test' >"$work/jar/META-INF/MANIFEST.MF"
+repack
 echo 'secret' >"$work/jar/stray.txt"
-(cd "$work/jar" && zip -q "$work/repo/build/libs/user-service-0.1.0-SNAPSHOT.jar" stray.txt)
+(cd "$work/jar" && zip -q "$jar" stray.txt)
 package
 expect 'a stray entry fails' 1 'unexpected JAR entries'
 
@@ -107,6 +126,24 @@ never() { [[ $output != *"$2"* ]] || { echo "FAILED: $1 printed $2" >&2; failed=
 
 publish "$built"
 expect 'publish an annotated tag through a draft' 0 $'DRAFT\nPUBLISHED'
+reject_files() {
+  run_publish LC_ALL=C
+  expect "$1" 1 "$2"
+  never "$1" DRAFT
+  never "$1" PUBLISHED
+}
+touch .extra
+reject_files 'an extra file fails' 'Unexpected release files'
+rm .extra
+cp app.jar.sha256 "$work/checksum"
+printf '%064d  app.jar\n' 0 >app.jar.sha256
+reject_files 'a wrong checksum fails' 'app.jar: FAILED'
+mv "$work/checksum" app.jar.sha256
+mv app.release.json "$work/metadata"
+jq '.version = "1.2.4"' "$work/metadata" >app.release.json
+reject_files 'mismatched metadata fails' 'The build does not match the tag'
+mv "$work/metadata" app.release.json
+
 git -C "$remote" tag -f v1.2.3 "$built" >/dev/null
 run_publish
 expect 'publish a lightweight tag' 0 $'DRAFT\nPUBLISHED'

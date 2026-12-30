@@ -7,7 +7,9 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import org.mockito.ArgumentMatchers.anyList
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.testcontainers.junit.jupiter.Container
@@ -122,6 +124,29 @@ class ProfileSearchFollowersTest {
         available = false
         val outage = search.search(viewer, "Fol_b", 10, null).items.single()
         assertThat(outage).containsEntry("userId", id(7)).doesNotContainKey("bio")
+    }
+
+    @Test
+    fun `공개 범위 규칙은 검색 항목과 페이지 정보에 같게 적용된다`() {
+        val before = search.search(viewer, "Fol", 3, null)
+        val slot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.HIDDEN)
+        val equipment = ProfileEquipment(badgeSlots = listOf(slot))
+        val store = mock(ProfileEquipmentStore::class.java)
+        `when`(store.loadByUserIds(anyList())).thenReturn(listOf(1, 2, 999).associate { id(it) to equipment })
+        val scoped = ProfileSearch(jdbc, store, port, cursors)
+
+        val after = scoped.search(viewer, "Fol", 3, null)
+        assertThat(after.items).isEqualTo(before.items)
+        assertThat(after.hasNext).isEqualTo(before.hasNext)
+        assertThat(cursors.decode(viewer, "Fol", after.nextCursor!!))
+            .isEqualTo(cursors.decode(viewer, "Fol", before.nextCursor!!))
+        assertThat(
+            scoped
+                .search(viewer, "Fol_me", 3, null)
+                .items
+                .single()
+                .getValue("equipment"),
+        ).isEqualTo(equipment.publicCardEquipment())
     }
 
     @Test

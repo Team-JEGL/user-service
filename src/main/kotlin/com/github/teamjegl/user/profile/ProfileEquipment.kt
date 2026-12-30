@@ -29,7 +29,7 @@ data class EquippedBadgeSlot(
     val slotIndex: Int,
     val awardId: UUID,
     val badgeId: UUID,
-    @get:JsonIgnore val badgeVisibility: BadgeOwnershipVisibility = BadgeOwnershipVisibility.PUBLIC,
+    @get:JsonIgnore val badgeVisibility: BadgeOwnershipVisibility,
 ) {
     fun visibleTo(owner: Boolean): Boolean = owner || badgeVisibility == BadgeOwnershipVisibility.PUBLIC
 }

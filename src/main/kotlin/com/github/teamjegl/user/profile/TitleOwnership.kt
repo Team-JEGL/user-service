@@ -22,6 +22,7 @@ internal const val TITLE_AWARD_TOPIC = "title.award.events"
 internal const val TITLE_AWARD_LISTENER_ID = "user-service-title"
 private const val TITLE_AWARD_GRANTED = "title.award.granted.v1"
 private const val TITLE_AWARD_REVOKED = "title.award.revoked.v1"
+private const val TITLE_EXPOSURE_CHANGED = "title.award.definition-exposure-changed.v1"
 private const val TITLE_AWARD_KIND = "TITLE"
 private const val TITLE_SERVICE_SOURCE = "/reward-service"
 private const val TITLE_SCHEMA_PREFIX = "urn:team-jegl:contracts:reward-service:event:"
@@ -46,6 +47,8 @@ data class TitleAwardGrant(
     val userId: UUID,
     val version: Long,
     val grantedAt: Instant,
+    /** Exposure of the definition at grant time; null when the event does not carry it. */
+    val definitionExposure: DefinitionExposure? = null,
 )
 
 data class TitleAwardRevocation(
@@ -74,9 +77,10 @@ data class OwnedTitleAward(
 
 /**
  * Validates and applies `title.award.granted.v1` and `title.award.revoked.v1` events
- * (common-contracts 1.6.0) into the local ownership Read Model. The Kafka listener stays stopped unless
- * `user.title-award.consumer.enabled` is true, because the topic, consumer group and DLT are provisioned
- * separately by infrastructure.
+ * (common-contracts 1.6.0) into the local ownership Read Model, and
+ * `title.award.definition-exposure-changed.v1` (D-V41-132) into the per-definition exposure state.
+ * The Kafka listener stays stopped unless `user.title-award.consumer.enabled` is true, because the topic,
+ * consumer group and DLT are provisioned separately by infrastructure.
  * Invalid envelopes and null-value records are not retried and go to the title DLT.
  */
 @Component
@@ -107,6 +111,7 @@ class TitleAwardEventHandler(
         return when (event.path("type").asString("")) {
             TITLE_AWARD_GRANTED -> ownership.recordGrant(parseGrant(event, key))
             TITLE_AWARD_REVOKED -> ownership.recordRevocation(parseRevocation(event, key))
+            TITLE_EXPOSURE_CHANGED -> ownership.recordDefinitionExposure(parseExposureChange(event, key))
             else -> false
         }
     }
@@ -132,7 +137,7 @@ class TitleAwardEventHandler(
         val awardId = requireUuid7(data.path("awardId"), "awardId")
         val titleId = requireUuid7(data.path("titleId"), "titleId")
         val userId = requireUuid7(data.path("userId"), "userId")
-        validateEnvelope(event, TITLE_AWARD_GRANTED, awardId.toString(), key)
+        validateEnvelope(event, TITLE_AWARD_GRANTED, "title-award/$awardId", key)
         val version = parseVersion(data.path("version"), TITLE_GRANT_VERSION)
         val grantedAt = parseInstant(data.path("grantedAt"))
         return TitleAwardGrant(
@@ -142,6 +147,7 @@ class TitleAwardEventHandler(
             userId = userId,
             version = version,
             grantedAt = grantedAt,
+            definitionExposure = parseGrantDefinitionExposure(data, ::invalidTitleEvent),
         )
     }
 
@@ -155,7 +161,7 @@ class TitleAwardEventHandler(
         val awardId = requireUuid7(data.path("awardId"), "awardId")
         val titleId = requireUuid7(data.path("titleId"), "titleId")
         val userId = requireUuid7(data.path("userId"), "userId")
-        validateEnvelope(event, TITLE_AWARD_REVOKED, awardId.toString(), key)
+        validateEnvelope(event, TITLE_AWARD_REVOKED, "title-award/$awardId", key)
         val version = parseVersion(data.path("version"), TITLE_REVOCATION_VERSION)
         // Unknown reason codes are a backward-compatible addition and still mean "revoked".
         val reasonCode =
@@ -176,16 +182,33 @@ class TitleAwardEventHandler(
         )
     }
 
+    private fun parseExposureChange(
+        event: JsonNode,
+        key: String?,
+    ): DefinitionExposureChange {
+        val data = event.path("data")
+        if (!data.isObject) invalidTitleEvent("Missing title definition data")
+        val eventId = requireUuid7(event.path("id"), "id")
+        val titleId = requireUuid7(data.path("titleId"), "titleId")
+        validateEnvelope(event, TITLE_EXPOSURE_CHANGED, "title-definition/$titleId", key)
+        if (parseInstant(data.path("changedAt")) != parseInstant(event.path("time"))) {
+            invalidTitleEvent("Mismatched changedAt")
+        }
+        return DefinitionExposureChange(eventId, titleId, parseDefinitionExposure(data, ::invalidTitleEvent))
+    }
+
     private fun validateEnvelope(
         event: JsonNode,
         type: String,
-        awardId: String,
+        subject: String,
         key: String?,
     ) {
+        // The partition key is the id the subject names: the award, or the definition for exposure changes.
+        val expectedKey = subject.substringAfter('/')
         val valid =
-            key == awardId &&
-                event.path("partitionkey").asString("") == awardId &&
-                event.path("subject").asString("") == "title-award/$awardId" &&
+            key == expectedKey &&
+                event.path("partitionkey").asString("") == expectedKey &&
+                event.path("subject").asString("") == subject &&
                 event.path("source").asString("") == TITLE_SERVICE_SOURCE &&
                 event.path("specversion").asString("") == "1.0" &&
                 event.path("datacontenttype").asString("") == "application/json" &&
@@ -225,11 +248,13 @@ private fun isValidTitleInstant(node: JsonNode): Boolean =
 
 private fun invalidTitleEvent(message: String): Nothing = throw InvalidTitleAwardEvent(message)
 
+@Suppress("TooManyFunctions")
 @Service
 class TitleOwnership(
     private val jdbc: JdbcClient,
     private val outbox: ProfileOutbox,
     private val tombstones: TitleAwardTombstones,
+    private val exposures: DefinitionExposures,
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -238,17 +263,32 @@ class TitleOwnership(
      * version >= 1. When a revocation arrived first, the grant is stored in the tombstone's terminal status
      * with the tombstone's version, so a later re-delivery cannot reactivate it. A grant whose user or
      * title differs from the stored award or tombstone is a contract violation and goes to the DLT.
+     *
+     * The definition exposure carried by the grant belongs to the definition, not to this award, so it is
+     * recorded for every newly inboxed grant, including one whose award is already stored or revoked.
      */
     @Transactional
     fun recordGrant(grant: TitleAwardGrant): Boolean {
         if (!jdbc.markTitleEventInboxed(grant.eventId)) return false
 
         lockAward(grant.awardId)
-        return findAward(grant.awardId)?.let { existing ->
+        val existing = findAward(grant.awardId)
+        if (existing != null) {
             requireSameSubject(existing.userId, existing.titleId, grant.userId, grant.titleId)
-            false
-        } ?: insertGrant(grant)
+        }
+        val inserted = existing == null && insertGrant(grant)
+        grant.definitionExposure?.let { exposures.record(DefinitionKind.TITLE, grant.titleId, it) }
+        return inserted
     }
+
+    /**
+     * Applies `title.award.definition-exposure-changed.v1`. Only the per-definition state changes: awards,
+     * profile revisions and profile events are untouched. A re-delivered event id changes nothing.
+     */
+    @Transactional
+    fun recordDefinitionExposure(change: DefinitionExposureChange): Boolean =
+        jdbc.markTitleEventInboxed(change.eventId) &&
+            exposures.record(DefinitionKind.TITLE, change.definitionId, change.exposure)
 
     private fun insertGrant(grant: TitleAwardGrant): Boolean {
         // A revocation recorded before this grant arrived keeps the award in its terminal status.

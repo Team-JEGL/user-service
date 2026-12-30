@@ -24,6 +24,7 @@ internal const val BADGE_AWARD_TOPIC = "badge.award.events"
 internal const val BADGE_AWARD_LISTENER_ID = "user-service-badge"
 private const val BADGE_AWARD_GRANTED = "badge.award.granted.v1"
 private const val BADGE_AWARD_REVOKED = "badge.award.revoked.v1"
+private const val BADGE_EXPOSURE_CHANGED = "badge.award.definition-exposure-changed.v1"
 private const val BADGE_AWARD_KIND = "BADGE"
 private const val BADGE_SERVICE_SOURCE = "/badge-service"
 private const val BADGE_SCHEMA_PREFIX = "urn:team-jegl:contracts:badge-service:event:"
@@ -59,6 +60,8 @@ data class BadgeAwardGrant(
     val sourceType: String,
     val sourceId: UUID,
     val grantedAt: Instant,
+    /** Exposure of the definition at grant time; null when the event does not carry it. */
+    val definitionExposure: DefinitionExposure? = null,
 )
 
 data class BadgeAwardRevocation(
@@ -90,7 +93,8 @@ data class OwnedBadgeAward(
 /**
  * Validates and applies `badge.award.granted.v1` and `badge.award.revoked.v1` events
  * (common-contracts 1.7.0) into the local ownership Read Model on the existing
- * `user-service-badge` consumer group. Grant consumption is controlled by
+ * `user-service-badge` consumer group, and `badge.award.definition-exposure-changed.v1` (D-V41-132)
+ * into the per-definition exposure state. Grant and definition exposure consumption is controlled by
  * `user.badge-award.consumer.enabled` (default true) and revocation consumption by
  * `user.badge-revocation.consumer.enabled` (default false). The listener starts whenever
  * either flag is enabled; invalid envelopes and null-value records are not retried and go
@@ -138,6 +142,11 @@ class BadgeAwardConsumer(
                 allowRevocation && ownership.recordRevocation(BadgeAwardParser.parseRevocation(event, key))
             }
 
+            // Definition state follows the grant flag: both feed the same per-definition state.
+            BADGE_EXPOSURE_CHANGED -> {
+                allowGrant && ownership.recordDefinitionExposure(BadgeAwardParser.parseExposureChange(event, key))
+            }
+
             else -> {
                 false
             }
@@ -170,7 +179,7 @@ internal object BadgeAwardParser {
         val awardId = requireBadgeUuid7(data.path("awardId"), "awardId")
         val badgeId = requireBadgeUuid7(data.path("badgeId"), "badgeId")
         val userId = requireBadgeUuid7(data.path("userId"), "userId")
-        validateEnvelope(event, BADGE_AWARD_GRANTED, awardId.toString(), key)
+        validateEnvelope(event, BADGE_AWARD_GRANTED, "award/$awardId", key)
         val tier = parseTier(data)
         val visibility = parseVisibility(data.path("badgeVisibility"))
         val sequence = parseSequence(data.path("awardSequence"))
@@ -187,6 +196,7 @@ internal object BadgeAwardParser {
             sourceType = sourceType,
             sourceId = sourceId,
             grantedAt = grantedAt,
+            definitionExposure = parseGrantDefinitionExposure(data, ::invalidEvent),
         )
     }
 
@@ -200,7 +210,7 @@ internal object BadgeAwardParser {
         val awardId = requireBadgeUuid7(data.path("awardId"), "awardId")
         val badgeId = requireBadgeUuid7(data.path("badgeId"), "badgeId")
         val userId = requireBadgeUuid7(data.path("userId"), "userId")
-        validateEnvelope(event, BADGE_AWARD_REVOKED, awardId.toString(), key)
+        validateEnvelope(event, BADGE_AWARD_REVOKED, "award/$awardId", key)
         val version = parseVersion(data.path("version"), BADGE_REVOCATION_VERSION)
         // Unknown reason codes are a backward-compatible addition and still mean "revoked".
         val reasonCode =
@@ -221,16 +231,33 @@ internal object BadgeAwardParser {
         )
     }
 
+    fun parseExposureChange(
+        event: JsonNode,
+        key: String?,
+    ): DefinitionExposureChange {
+        val data = event.path("data")
+        if (!data.isObject) invalidEvent("Missing badge definition data")
+        val eventId = requireBadgeUuid7(event.path("id"), "id")
+        val badgeId = requireBadgeUuid7(data.path("badgeId"), "badgeId")
+        validateEnvelope(event, BADGE_EXPOSURE_CHANGED, "badge-definition/$badgeId", key)
+        if (parseBadgeInstant(data.path("changedAt")) != parseBadgeInstant(event.path("time"))) {
+            invalidEvent("Mismatched changedAt")
+        }
+        return DefinitionExposureChange(eventId, badgeId, parseDefinitionExposure(data, ::invalidEvent))
+    }
+
     private fun validateEnvelope(
         event: JsonNode,
         type: String,
-        awardId: String,
+        subject: String,
         key: String?,
     ) {
+        // The partition key is the id the subject names: the award, or the definition for exposure changes.
+        val expectedKey = subject.substringAfter('/')
         val valid =
-            key == awardId &&
-                event.path("partitionkey").asString("") == awardId &&
-                event.path("subject").asString("") == "award/$awardId" &&
+            key == expectedKey &&
+                event.path("partitionkey").asString("") == expectedKey &&
+                event.path("subject").asString("") == subject &&
                 event.path("source").asString("") == BADGE_SERVICE_SOURCE &&
                 event.path("specversion").asString("") == "1.0" &&
                 event.path("datacontenttype").asString("") == "application/json" &&
@@ -315,6 +342,7 @@ class BadgeOwnership(
     private val jdbc: JdbcClient,
     private val outbox: ProfileOutbox,
     private val tombstones: BadgeAwardTombstones,
+    private val exposures: DefinitionExposures,
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -323,17 +351,32 @@ class BadgeOwnership(
      * version >= 1. When a revocation arrived first, the grant is stored in the tombstone's terminal status
      * with the tombstone's version, so a later re-delivery cannot reactivate it. A grant whose user or
      * badge differs from the stored award or tombstone is a contract violation and goes to the DLT.
+     *
+     * The definition exposure carried by the grant belongs to the definition, not to this award, so it is
+     * recorded for every newly inboxed grant, including one whose award is already stored or revoked.
      */
     @Transactional
     fun recordGrant(grant: BadgeAwardGrant): Boolean {
         if (!jdbc.markBadgeEventInboxed(grant.eventId)) return false
 
         lockAward(grant.awardId)
-        return findAward(grant.awardId)?.let { existing ->
+        val existing = findAward(grant.awardId)
+        if (existing != null) {
             requireSameBadgeSubject(existing.userId, existing.badgeId, grant.userId, grant.badgeId)
-            false
-        } ?: insertGrant(grant)
+        }
+        val inserted = existing == null && insertGrant(grant)
+        grant.definitionExposure?.let { exposures.record(DefinitionKind.BADGE, grant.badgeId, it) }
+        return inserted
     }
+
+    /**
+     * Applies `badge.award.definition-exposure-changed.v1`. Only the per-definition state changes: awards,
+     * profile revisions and profile events are untouched. A re-delivered event id changes nothing.
+     */
+    @Transactional
+    fun recordDefinitionExposure(change: DefinitionExposureChange): Boolean =
+        jdbc.markBadgeEventInboxed(change.eventId) &&
+            exposures.record(DefinitionKind.BADGE, change.definitionId, change.exposure)
 
     private fun insertGrant(grant: BadgeAwardGrant): Boolean {
         // A revocation recorded before this grant arrived keeps the award in its terminal status.

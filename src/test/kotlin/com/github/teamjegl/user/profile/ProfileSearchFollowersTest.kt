@@ -3,6 +3,7 @@ package com.github.teamjegl.user.profile
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.flywaydb.core.Flyway
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -80,6 +81,14 @@ class ProfileSearchFollowersTest {
         unanswered.clear()
         calls.clear()
         available = true
+    }
+
+    /** Removes what [equipBadge] inserted, so no equipment, slot or ownership row reaches another test. */
+    @AfterEach
+    fun removeEquippedBadges() {
+        for (table in listOf("profile_badge_slot", "profile_equipment", "profile_badge_ownership")) {
+            jdbc.sql("delete from $table").update()
+        }
     }
 
     @Test

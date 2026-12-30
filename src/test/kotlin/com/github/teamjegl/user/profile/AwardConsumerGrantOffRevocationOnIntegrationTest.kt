@@ -134,6 +134,9 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
                 .replace("\"awardSequence\":1", "\"awardSequence\":0")
         send(BADGE_AWARD_TOPIC, skippedBadgeAwardId, badgeGrant)
         send(BADGE_AWARD_TOPIC, skippedBadgeAwardId, badBadgeGrant)
+        // Definition exposure follows the grant flag, so valid and malformed state events are skipped as well.
+        send(BADGE_AWARD_TOPIC, seeded.badgeId, badgeExposureEvent(seeded.badgeId, version = 1))
+        send(BADGE_AWARD_TOPIC, seeded.badgeId, badgeExposureEvent(seeded.badgeId, version = 0))
         send(
             BADGE_AWARD_TOPIC,
             seeded.badgeAwardId,
@@ -167,6 +170,11 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
         assertThat(badgeStatus(skippedBadgeAwardId)).isNull()
         assertThat(
             count("select count(*) from profile_badge_inbox where event_id = :id", skippedBadgeGrantEventId),
+        ).isZero()
+
+        assertThat(count("select count(*) from profile_badge_inbox where event_id = :id", EXPOSURE_EVENT_ID)).isZero()
+        assertThat(
+            count("select count(*) from profile_definition_exposure where definition_id = :id", seeded.badgeId),
         ).isZero()
 
         assertThat(titleOwnership.findActiveAward(seeded.userId, seeded.titleAwardId)).isNotNull()
@@ -282,6 +290,25 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
             return records
         }
     }
+
+    private fun badgeExposureEvent(
+        badgeId: UUID,
+        version: Long,
+    ): String =
+        """
+        {
+          "specversion":"1.0",
+          "id":"$EXPOSURE_EVENT_ID",
+          "source":"/badge-service",
+          "type":"badge.award.definition-exposure-changed.v1",
+          "subject":"badge-definition/$badgeId",
+          "time":"2026-12-30T00:00:00Z",
+          "datacontenttype":"application/json",
+          "dataschema":"urn:team-jegl:contracts:badge-service:event:badge.award.definition-exposure-changed.v1",
+          "partitionkey":"$badgeId",
+          "data":{"badgeId":"$badgeId","visibility":"PUBLIC","version":$version,"changedAt":"2026-12-30T00:00:00Z"}
+        }
+        """.trimIndent()
 
     private fun badgeGrantEvent(
         eventId: UUID,
@@ -399,6 +426,7 @@ class AwardConsumerGrantOffRevocationOnIntegrationTest {
         """.trimIndent()
 
     companion object {
+        private val EXPOSURE_EVENT_ID: UUID = newProfileId()
         private val TIMEOUT: Duration = Duration.ofSeconds(30)
 
         @Container

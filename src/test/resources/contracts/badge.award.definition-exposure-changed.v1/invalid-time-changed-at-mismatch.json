@@ -1,0 +1,17 @@
+{
+  "specversion": "1.0",
+  "id": "01a22161-fe80-7000-8000-0000000ee10c",
+  "source": "/badge-service",
+  "type": "badge.award.definition-exposure-changed.v1",
+  "subject": "badge-definition/01a22161-fe80-7000-8000-00000000b001",
+  "time": "2026-12-30T00:00:01Z",
+  "datacontenttype": "application/json",
+  "dataschema": "urn:team-jegl:contracts:badge-service:event:badge.award.definition-exposure-changed.v1",
+  "partitionkey": "01a22161-fe80-7000-8000-00000000b001",
+  "data": {
+    "badgeId": "01a22161-fe80-7000-8000-00000000b001",
+    "visibility": "PUBLIC",
+    "version": 1,
+    "changedAt": "2026-12-30T00:00:00Z"
+  }
+}

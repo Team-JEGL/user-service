@@ -251,9 +251,9 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
 `title.award.events`(그룹 `user-service-title`)는 `USER_TITLE_AWARD_CONSUMER_ENABLED` 하나가
 지급과 회수를 함께 제어한다.
 
-- `USER_BADGE_AWARD_CONSUMER_ENABLED`(기본 `true`): `badge.award.events`의 지급(`badge.award.granted.v1`) 소비만 제어한다.
+- `USER_BADGE_AWARD_CONSUMER_ENABLED`(기본 `true`): `badge.award.events`의 지급(`badge.award.granted.v1`)과 정의 공개 상태(`badge.award.definition-exposure-changed.v1`) 소비를 제어한다.
 - `USER_BADGE_REVOCATION_CONSUMER_ENABLED`(기본 `false`): `badge.award.events`의 배지 회수(`badge.award.revoked.v1`) 소비만 제어한다.
-- `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`): `title.award.events`의 칭호 지급(`title.award.granted.v1`)과 회수(`title.award.revoked.v1`) 소비를 함께 제어한다.
+- `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`): `title.award.events`의 칭호 지급(`title.award.granted.v1`), 회수(`title.award.revoked.v1`), 정의 공개 상태(`title.award.definition-exposure-changed.v1`) 소비를 함께 제어한다.
 
 배지 리스너(`user-service-badge`)는 배지 지급 flag와 배지 회수 flag 중 하나라도 켜져 있으면 기동하고,
 둘 다 꺼져 있으면 기동하지 않는다(`autoStartup=false`). 배지 회수 flag를 꺼도 배지 지급 소비는 계속되며,
@@ -269,7 +269,7 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
     `user-service-badge`가 배지 지급 소비를 계속하면서 배지 회수 레코드는 적용하지 않고 오프셋을 커밋한다.
     따라서 회수 flag가 꺼져 있는 동안 커밋된 배지 회수 이벤트는 flag를 다시 켜더라도 자동으로 다시 읽히지 않는다.
   - 반대로 `USER_BADGE_AWARD_CONSUMER_ENABLED=false` + `USER_BADGE_REVOCATION_CONSUMER_ENABLED=true` 상태에서는
-    배지 지급(`badge.award.granted.v1`) 레코드가 적용 없이 오프셋이 커밋되어 다시 읽히지 않는다.
+    배지 지급(`badge.award.granted.v1`)과 정의 공개 상태(`badge.award.definition-exposure-changed.v1`) 레코드가 적용 없이 오프셋이 커밋되어 다시 읽히지 않는다.
 - 배포:
   - 배지 회수: V15~V17 마이그레이션을 포함한 이 버전으로 모든 인스턴스를 교체한 뒤,
     `USER_BADGE_REVOCATION_CONSUMER_ENABLED=true`로 모든 인스턴스의 배지 회수 소비를 켠 다음 `reward-service`의
@@ -294,20 +294,43 @@ T-E 개인정보 제외 조건을 적용해 생성 이벤트의 닉네임과 로
     모든 인스턴스의 `USER_BADGE_REVOCATION_CONSUMER_ENABLED=false` 적용을 확인한다.
     칭호는 `USER_TITLE_AWARD_CONSUMER_ENABLED=false`로 끈 뒤 모든 인스턴스의 칭호 리스너(`user-service-title`)
     정지를 확인한다. 두 조건을 확인한 뒤 이전 버전으로 롤백하며,
-    V12·V15(`event_version default 1`)·V16(`badge_id` nullable)은 이전 버전과 호환된다.
+    V12·V15(`event_version default 1`)·V16(`badge_id` nullable)·V18(새 테이블만 추가)은 이전 버전과 호환된다.
 - 실패·비노출: 스키마·계약 위반 메시지는 재시도 없이 각 토픽의 `.user-service.dlt`로 전달하고
   DLT 헤더에서 예외 메시지·스택트레이스를 제외한다. 회수 로그·오류 응답·DLT 헤더에는 배지·칭호 코드,
   조건, 공개 여부를 넣지 않는다.
 
 | 환경 변수 | 설명 |
 | --- | --- |
-| `USER_BADGE_AWARD_CONSUMER_ENABLED` | `badge.award.events` 지급 소비 활성화(기본 `true`, 운영 변경 시 사용자 승인 필요) |
+| `USER_BADGE_AWARD_CONSUMER_ENABLED` | `badge.award.events` 지급·정의 공개 상태 소비 활성화(기본 `true`, 운영 변경 시 사용자 승인 필요) |
 | `USER_BADGE_REVOCATION_CONSUMER_ENABLED` | `badge.award.events` 배지 회수 소비 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
 | `USER_BADGE_AWARD_CONSUMER_GROUP` | 기본 `user-service-badge` |
 | `USER_BADGE_AWARD_DEAD_LETTER_TOPIC` | 기본 `badge.award.events.user-service.dlt` |
-| `USER_TITLE_AWARD_CONSUMER_ENABLED` | `title.award.events` 지급·회수 소비 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
+| `USER_TITLE_AWARD_CONSUMER_ENABLED` | `title.award.events` 지급·회수·정의 공개 상태 소비 활성화(기본 `false`, 운영 변경 시 사용자 승인 필요) |
 | `USER_TITLE_AWARD_CONSUMER_GROUP` | 기본 `user-service-title` |
 | `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` | 기본 `title.award.events.user-service.dlt` |
+
+### 정의 공개 상태 저장 (D-V41-132)
+
+배지·칭호 정의의 공개 상태(`PUBLIC`/`HIDDEN`)를 지급 건이 아니라 **정의 단위**로 `profile_definition_exposure`(V18)에
+저장한다. 지급 건의 `badgeVisibility`(소유자의 전시 설정)와는 다른 값이다. 이 단계는 저장만 하며 API 응답은 바꾸지 않는다.
+
+- **행이 없으면 "모름"이고, 모름은 공개가 아니다.** 저장된 상태를 읽는 쪽은 행이 없는 정의를 `HIDDEN`으로 다뤄야 한다.
+  그래서 `visibility`에 기본값을 두지 않고, 마이그레이션도 기존 정의의 상태를 추정해 채우지 않는다.
+- 입력은 두 가지다.
+  - 지급 이벤트의 선택 필드 `data.definitionExposure`. 필드가 없으면 저장된 상태를 바꾸지 않는다.
+  - `badge.award.definition-exposure-changed.v1`, `title.award.definition-exposure-changed.v1`. 기존 토픽과 그룹을 그대로 쓰고
+    레코드 키와 `partitionkey`는 정의 ID, `subject`는 `badge-definition/<badgeId>`, `title-definition/<titleId>`다.
+- 정의별로 `version`이 가장 큰 값만 남긴다. 같은 `version`에 다른 값이 오면 `HIDDEN`을 남기고 정의 ID 없이 경고를 기록한다.
+  한 문장으로 갱신하므로 도착 순서나 동시 처리와 관계없이 결과가 같다.
+- 모르는 `visibility` 문자열은 `HIDDEN`으로 저장한다. 같은 `version`으로 다시 발행해도 `HIDDEN`이 유지되므로, 값을 바로잡으려면
+  생산자가 `version`을 올려 발행해야 한다. `definitionExposure`가 객체가 아니거나, `visibility`가 문자열이 아니거나,
+  `version`이 없거나 1 미만이면 이벤트 전체를 DLT로 보낸다.
+- 처리 순서: inbox 기록 → 지급 처리(지급 이벤트일 때) → 정의 상태 저장을 한 트랜잭션에서 한다. 이미 저장된 지급이나 먼저 회수된
+  지급이어도 새 이벤트 ID면 정의 상태를 반영한다. 이미 처리한 이벤트 ID는 아무것도 바꾸지 않는다.
+- 상태 변경만으로는 프로필 revision을 올리거나 `user.profile.updated.v1`을 발행하지 않는다.
+- 소비 여부는 배지는 `USER_BADGE_AWARD_CONSUMER_ENABLED`, 칭호는 `USER_TITLE_AWARD_CONSUMER_ENABLED`를 따른다. 소비가 꺼져 있거나
+  이전 버전 인스턴스가 처리해 상태가 빠졌다면, 모든 인스턴스를 교체하고 소비를 켠 뒤 생산자가 정의별 현재 상태를 **새 이벤트 ID**로
+  다시 발행해 복구한다. `version`은 그대로여도 된다. 이전 버전이 이미 처리한 지급 이벤트를 다시 읽어도 inbox에서 걸러지므로 복구되지 않는다.
 
 ## 저장소 포트
 

@@ -7,9 +7,7 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
-import org.mockito.ArgumentMatchers.anyList
 import org.mockito.Mockito.mock
-import org.mockito.Mockito.`when`
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.testcontainers.junit.jupiter.Container
@@ -127,26 +125,25 @@ class ProfileSearchFollowersTest {
     }
 
     @Test
-    fun `공개 범위 규칙은 검색 항목과 페이지 정보에 같게 적용된다`() {
-        val before = search.search(viewer, "Fol", 3, null)
-        val slot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.HIDDEN)
-        val equipment = ProfileEquipment(badgeSlots = listOf(slot))
-        val store = mock(ProfileEquipmentStore::class.java)
-        `when`(store.loadByUserIds(anyList())).thenReturn(listOf(1, 2, 999).associate { id(it) to equipment })
+    fun `view scope rules apply equally to search items and page information`() {
+        val store = ProfileEquipmentStore(jdbc, mock(BadgeOwnership::class.java), mock(TitleOwnership::class.java))
         val scoped = ProfileSearch(jdbc, store, port, cursors)
+        val before = scoped.search(viewer, "Fol", 3, null)
+        val awards = listOf(1, 2, 999).associate { id(it) to equipBadge(id(it), BadgeOwnershipVisibility.HIDDEN) }
 
         val after = scoped.search(viewer, "Fol", 3, null)
+        assertThat(after.items.map { it["userId"] }).containsExactly(id(1), id(2))
         assertThat(after.items).isEqualTo(before.items)
         assertThat(after.hasNext).isEqualTo(before.hasNext)
         assertThat(cursors.decode(viewer, "Fol", after.nextCursor!!))
             .isEqualTo(cursors.decode(viewer, "Fol", before.nextCursor!!))
-        assertThat(
-            scoped
-                .search(viewer, "Fol_me", 3, null)
-                .items
-                .single()
-                .getValue("equipment"),
-        ).isEqualTo(equipment.publicCardEquipment())
+
+        val own = scoped.search(viewer, "Fol_me", 3, null).items.single()
+        val slot = awards.getValue(viewer)
+        assertThat(own)
+            .containsEntry("representativeBadgeId", slot.badgeId)
+            .containsEntry("equipment", PublicProfileEquipment(badgeSlots = listOf(slot)))
+            .containsEntry("appearance", ProfileEquipment(badgeSlots = listOf(slot)).appearance())
     }
 
     @Test
@@ -342,6 +339,33 @@ class ProfileSearchFollowersTest {
             .param("bioVisibility", bio.name)
             .param("searchable", searchable)
             .update()
+    }
+
+    private fun equipBadge(
+        userId: UUID,
+        visibility: BadgeOwnershipVisibility,
+    ): EquippedBadgeSlot {
+        val slot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), visibility)
+        jdbc
+            .sql(
+                """
+                with award as (
+                    insert into profile_badge_ownership (award_id, badge_id, user_id, badge_visibility, award_sequence,
+                        source_type, source_id, granted_at)
+                    values (:award, :badge, :user, :visibility, 1, 'ADMIN_GRANT', :award, now())
+                ), equipment as (
+                    insert into profile_equipment (equipment_id, user_id, version) values (:equipment, :user, 1)
+                )
+                insert into profile_badge_slot (equipment_id, slot_index, award_id, badge_id)
+                values (:equipment, 0, :award, :badge)
+                """.trimIndent(),
+            ).param("award", slot.awardId)
+            .param("badge", slot.badgeId)
+            .param("user", userId)
+            .param("visibility", visibility.name)
+            .param("equipment", newProfileId())
+            .update()
+        return slot
     }
 
     private fun assertThatProblem(call: () -> Unit) {

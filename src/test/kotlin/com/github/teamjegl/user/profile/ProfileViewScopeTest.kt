@@ -2,6 +2,7 @@ package com.github.teamjegl.user.profile
 
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.time.Instant
 import java.util.UUID
@@ -16,47 +17,87 @@ class ProfileViewScopeTest {
     private val badgeId = newProfileId()
 
     @Test
-    fun `공개 범위 규칙 적용 - 타인 응답은 미장착 응답과 같다`() {
-        val unequipped = profile(ProfileEquipment())
-        val equipped = profile(equipment(BadgeOwnershipVisibility.HIDDEN))
-        for (follower in listOf(false, true)) {
-            assertThat(card(equipped, viewerId, follower)).isEqualTo(card(unequipped, viewerId, follower))
-            val body = channelBody(equipped, viewerId, follower)
-            val expected = channelBody(unequipped, viewerId, follower)
-            assertThat(json.writeValueAsString(body)).isEqualTo(json.writeValueAsString(expected))
+    fun `view scope rules give other viewers the same card as an unequipped profile`() {
+        for (setting in Visibility.entries) {
+            val unequipped = profile(ProfileEquipment(), setting)
+            val equipped = profile(equipment(BadgeOwnershipVisibility.HIDDEN), setting)
+            for (follower in listOf(false, true)) {
+                assertThat(cards(equipped, viewerId, follower))
+                    .describedAs("setting %s, follower %s", setting, follower)
+                    .isEqualTo(cards(unequipped, viewerId, follower))
+            }
         }
     }
 
     @Test
-    fun `공개 범위 규칙 적용 - 본인 응답에는 자기 항목이 모두 있다`() {
-        val equipped = profile(equipment(BadgeOwnershipVisibility.HIDDEN))
-        val bodies =
-            listOf(
-                card(equipped, ownerId, follower = false),
-                json.writeValueAsString(channelBody(equipped, ownerId, follower = false)),
+    fun `view scope rules keep every own item on the owner card`() {
+        for (setting in Visibility.entries) {
+            for (visibility in BadgeOwnershipVisibility.entries) {
+                cards(profile(equipment(visibility), setting), ownerId, follower = false).forEach(::assertShown)
+            }
+        }
+    }
+
+    @Test
+    fun `view scope rules follow the representative badge setting for each viewer`() {
+        val shownTo =
+            mapOf(
+                Visibility.PUBLIC to setOf(false, true),
+                Visibility.FOLLOWERS to setOf(true),
+                Visibility.PRIVATE to emptySet(),
             )
-        for (body in bodies) assertThat(body).contains(awardId.toString(), badgeId.toString())
+        for ((setting, followers) in shownTo) {
+            val profile = profile(equipment(BadgeOwnershipVisibility.PUBLIC), setting)
+            for (follower in listOf(false, true)) {
+                val assertion: (JsonNode) -> Unit = if (follower in followers) ::assertShown else ::assertNotShown
+                cards(profile, viewerId, follower).forEach(assertion)
+            }
+        }
     }
 
     @Test
-    fun `공개 범위 규칙 적용 - 공개 항목은 소유자의 대표 배지 설정을 따른다`() {
-        val equipment = equipment(BadgeOwnershipVisibility.PUBLIC)
-        val open = profile(equipment)
-        val closed = profile(equipment, ProfileVisibility(representativeBadge = Visibility.PRIVATE))
-        for (body in listOf(card(open, viewerId, false), channelJson(open))) {
-            assertThat(body).contains(awardId.toString(), badgeId.toString())
+    fun `view scope rules apply the channel ceiling before the representative badge setting`() {
+        val profile = profile(equipment(BadgeOwnershipVisibility.PUBLIC), Visibility.PUBLIC)
+        for (ceiling in SpaceVisibilityCeiling.entries + null) {
+            assertShown(channelCard(profile, ownerId, follower = false, ceiling = ceiling))
+            val other = channelCard(profile, viewerId, follower = true, ceiling = ceiling)
+            if (ceilingAllowsNonOwner(ceiling)) assertShown(other) else assertNotShown(other)
         }
-        for (body in listOf(card(closed, viewerId, false), channelJson(closed))) {
-            assertThat(body).doesNotContain(awardId.toString(), badgeId.toString())
-        }
+    }
+
+    private fun assertShown(card: JsonNode) {
+        assertThat(card.path("representativeBadgeId").asString("")).isEqualTo(badgeId.toString())
+        val equipment = card.path("equipment")
+        assertThat(equipment.propertyNames()).containsExactlyInAnyOrderElementsOf(equipmentFields)
+        val slot = equipment.path("badgeSlots").single()
+        assertThat(slot.propertyNames()).containsExactlyInAnyOrder("slotIndex", "awardId", "badgeId")
+        assertThat(slot.path("slotIndex").asInt()).isZero()
+        assertThat(slot.path("awardId").asString("")).isEqualTo(awardId.toString())
+        assertThat(slot.path("badgeId").asString("")).isEqualTo(badgeId.toString())
+        val appearance = card.path("appearance")
+        assertThat(appearance.path("themeSource").asString("")).isEqualTo("REPRESENTATIVE_BADGE")
+        assertThat(appearance.path("themeBadgeAwardId").asString("")).isEqualTo(awardId.toString())
+        assertThat(appearance.path("themeBadgeId").asString("")).isEqualTo(badgeId.toString())
+    }
+
+    private fun assertNotShown(card: JsonNode) {
+        assertThat(card.has("representativeBadgeId")).isFalse()
+        val equipment = card.path("equipment")
+        assertThat(equipment.propertyNames()).containsExactlyInAnyOrderElementsOf(equipmentFields)
+        assertThat(equipment.path("badgeSlots").isArray).isTrue()
+        assertThat(equipment.path("badgeSlots").isEmpty).isTrue()
+        val appearance = card.path("appearance")
+        assertThat(appearance.path("themeSource").asString("")).isEqualTo("DEFAULT")
+        assertThat(appearance.path("themeBadgeAwardId").isNull).isTrue()
+        assertThat(appearance.path("themeBadgeId").isNull).isTrue()
     }
 
     private fun equipment(visibility: BadgeOwnershipVisibility) =
-        ProfileEquipment(badgeSlots = listOf(EquippedBadgeSlot(0, awardId, badgeId, visibility)))
+        ProfileEquipment(version = 1, badgeSlots = listOf(EquippedBadgeSlot(0, awardId, badgeId, visibility)))
 
     private fun profile(
         equipment: ProfileEquipment,
-        visibility: ProfileVisibility = ProfileVisibility(),
+        representativeBadge: Visibility,
     ) = Profile(
         userId = ownerId,
         nickname = "ScopeUser",
@@ -66,23 +107,35 @@ class ProfileViewScopeTest {
         createdAt = Instant.EPOCH,
         updatedAt = Instant.EPOCH,
         revision = 1,
-        visibility = visibility,
+        visibility = ProfileVisibility(representativeBadge = representativeBadge),
         equipment = equipment,
     )
 
-    private fun card(
+    /** The profile card, also used for search items, and the channel card. */
+    private fun cards(
         profile: Profile,
         viewer: UUID,
         follower: Boolean,
-    ): String = json.writeValueAsString(profile.publicView(viewer, follower))
+    ): List<JsonNode> =
+        listOf(
+            tree(profile.publicView(viewer, follower)),
+            channelCard(profile, viewer, follower, SpaceVisibilityCeiling.MEMBERS_ONLY),
+        )
 
-    private fun channelJson(profile: Profile): String = json.writeValueAsString(channelBody(profile, viewerId, false))
-
-    private fun channelBody(
+    private fun channelCard(
         profile: Profile,
         viewer: UUID,
         follower: Boolean,
-    ): Map<String, Any?> =
-        ChannelProfileRecord(userId = ownerId, channelId = channelId)
-            .toResolvedPublicBody(profile, viewer, follower, SpaceVisibilityCeiling.MEMBERS_ONLY)
+        ceiling: SpaceVisibilityCeiling?,
+    ): JsonNode =
+        tree(
+            ChannelProfileRecord(userId = ownerId, channelId = channelId)
+                .toResolvedPublicBody(profile, viewer, follower, ceiling),
+        )
+
+    private fun tree(body: Map<String, Any?>): JsonNode = json.readTree(json.writeValueAsString(body))
+
+    private companion object {
+        val equipmentFields = listOf("badgeSlotCount", "primarySlotIndex", "badgeSlots", "equippedTitle")
+    }
 }

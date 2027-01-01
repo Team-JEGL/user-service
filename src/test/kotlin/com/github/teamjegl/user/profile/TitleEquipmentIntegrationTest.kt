@@ -300,7 +300,7 @@ class TitleEquipmentIntegrationTest {
         )
         stubToken(viewerToken, viewerId.toString(), "user.profile.public:read")
 
-        profiles.patch(ownerId, null, json.readTree("""{"nickname":"TitleCardUser","bio":"hello"}"""))
+        profiles.patch(ownerId, null, json.readTree("""{"nickname":"TitleCard","bio":"hello"}"""))
         profiles.setImage(ownerId, newProfileId())
 
         // Equip title only: U-01 keeps themeSource = DEFAULT while title drives titleStyle*.
@@ -328,7 +328,7 @@ class TitleEquipmentIntegrationTest {
         mvc
             .get(PROFILE_COLLECTION) {
                 header(HttpHeaders.AUTHORIZATION, "Bearer $viewerToken")
-                param("query", "TitleCardUser")
+                param("query", "TitleCard")
             }.andExpect {
                 status { isOk() }
                 jsonPath("$.items[0].userId") { value(ownerId.toString()) }
@@ -388,7 +388,7 @@ class TitleEquipmentIntegrationTest {
             mvc
                 .get(PROFILE_COLLECTION) {
                     header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
-                    param("query", "TitleCardUser")
+                    param("query", "TitleCard")
                 }.andExpect {
                     status { isOk() }
                     jsonPath("$.items[0].equipment.version") { doesNotHaveJsonPath() }
@@ -435,7 +435,7 @@ class TitleEquipmentIntegrationTest {
             mvc
                 .get(PROFILE_COLLECTION) {
                     header(HttpHeaders.AUTHORIZATION, "Bearer ${fixture.viewerToken}")
-                    param("query", "TitleCardUser")
+                    param("query", "TitleCard")
                 }.andExpect { status { isOk() } }
                 .andReturn()
                 .response

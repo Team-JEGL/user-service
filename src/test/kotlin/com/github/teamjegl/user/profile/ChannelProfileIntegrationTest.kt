@@ -251,7 +251,7 @@ class ChannelProfileIntegrationTest {
             .patch("/api/v1/profiles/me") {
                 header(HttpHeaders.AUTHORIZATION, "Bearer $ownerToken")
                 contentType = MERGE_PATCH
-                content = """{"nickname":"UpdatedBaseNick"}"""
+                content = """{"nickname":"NewBase"}"""
             }.andExpect { status { isOk() } }
         patchOwnChannel(ownerToken, channelId, """{"bio":{"mode":"CLEAR"}}""", firstEtag).andExpect {
             status { isPreconditionFailed() }

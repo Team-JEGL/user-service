@@ -170,7 +170,11 @@ internal object PrivacyPatch {
     }
 }
 
-internal val nicknamePattern = Regex("[가-힣A-Za-z0-9_]{2,20}")
+private const val NICKNAME_CHARS = "[가-힣A-Za-z0-9_]"
+internal val nicknamePattern = Regex("${NICKNAME_CHARS}{2,10}")
+
+// Search queries, channel displayName overrides, and AI nicknames keep the 2-20 rule separately from human nicknames.
+internal val legacyCompatibleNicknamePattern = Regex("${NICKNAME_CHARS}{2,20}")
 
 internal fun invalid(
     pointer: String? = null,

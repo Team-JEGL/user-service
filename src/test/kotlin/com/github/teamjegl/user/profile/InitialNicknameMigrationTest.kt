@@ -14,10 +14,11 @@ import java.util.UUID
 class InitialNicknameMigrationTest {
     @Test
     fun `migration replaces legacy defaults and preserves chosen nicknames and cooldowns`() {
-        val dataSource = DriverManagerDataSource(postgres.jdbcUrl, postgres.username, postgres.password)
+        val dataSource = dataSourceFor("v6_test")
         Flyway
             .configure()
             .dataSource(dataSource)
+            .schemas("v6_test")
             .target("5")
             .load()
             .migrate()
@@ -34,6 +35,7 @@ class InitialNicknameMigrationTest {
         Flyway
             .configure()
             .dataSource(dataSource)
+            .schemas("v6_test")
             .target("6")
             .load()
             .migrate()
@@ -64,6 +66,81 @@ class InitialNicknameMigrationTest {
                 .single()
         assertThat(nickname).matches("user_[0-9a-f]{15}").doesNotContain(newId.toString())
     }
+
+    @Test
+    fun `V19 migration updates default initial nickname to 10 characters while preserving existing nicknames`() {
+        val dataSource = dataSourceFor("v19_test")
+        Flyway
+            .configure()
+            .dataSource(dataSource)
+            .schemas("v19_test")
+            .target("18")
+            .load()
+            .migrate()
+        val jdbc = JdbcClient.create(dataSource)
+        val existingAutoId = UUID.randomUUID()
+        val existingLongId = UUID.randomUUID()
+        jdbc
+            .sql(
+                """
+                insert into profile(
+                    user_id, nickname, locale, time_zone, level, created_at, updated_at,
+                    revision, nickname_changed_at
+                ) values
+                    (:autoId, default, 'ko', 'UTC', 0, now(), now(), 0, null),
+                    (:longId, 'legacy_long_15_ch', 'ko', 'UTC', 0, now(), now(), 1, now())
+                """.trimIndent(),
+            ).param("autoId", existingAutoId)
+            .param("longId", existingLongId)
+            .update()
+        val autoBefore = queryNickname(jdbc, existingAutoId)
+        assertThat(autoBefore).matches("user_[0-9a-f]{15}")
+
+        Flyway
+            .configure()
+            .dataSource(dataSource)
+            .schemas("v19_test")
+            .target("19")
+            .load()
+            .migrate()
+
+        assertThat(queryNickname(jdbc, existingAutoId)).isEqualTo(autoBefore)
+        assertThat(queryNickname(jdbc, existingLongId)).isEqualTo("legacy_long_15_ch")
+
+        val newId = UUID.randomUUID()
+        val newNickname =
+            jdbc
+                .sql(
+                    """
+                    insert into profile(user_id, locale, time_zone, level, created_at, updated_at)
+                    values (:id, 'ko', 'UTC', 0, now(), now())
+                    returning nickname
+                    """.trimIndent(),
+                ).param("id", newId)
+                .query(String::class.java)
+                .single()
+        assertThat(newNickname).matches("u_[0-9a-f]{8}").hasSize(10)
+        assertThat(nicknamePattern.matches(newNickname)).isTrue()
+    }
+
+    private fun dataSourceFor(schema: String): DriverManagerDataSource {
+        val sep = if ('?' in postgres.jdbcUrl) '&' else '?'
+        return DriverManagerDataSource(
+            "${postgres.jdbcUrl}${sep}currentSchema=$schema",
+            postgres.username,
+            postgres.password,
+        )
+    }
+
+    private fun queryNickname(
+        jdbc: JdbcClient,
+        userId: UUID,
+    ): String =
+        jdbc
+            .sql("select nickname from profile where user_id = :id")
+            .param("id", userId)
+            .query(String::class.java)
+            .single()
 
     private fun insertLegacyProfiles(
         jdbc: JdbcClient,

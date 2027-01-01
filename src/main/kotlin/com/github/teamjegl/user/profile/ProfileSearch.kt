@@ -75,7 +75,7 @@ class ProfileSearch(
         limit: Int,
         cursor: String?,
     ): ProfileSearchPage {
-        if (!nicknamePattern.matches(query)) invalid("#/query/query")
+        if (!legacyCompatibleNicknamePattern.matches(query)) invalid("#/query/query")
         if (limit !in 1..MAX_LIMIT) invalid("#/query/limit")
         val upper = prefixUpperBound(query) ?: invalid("#/query/query")
         val rows = scan(viewer, query, upper, cursor?.let { decode(viewer, query, it) }, limit + 1)

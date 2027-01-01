@@ -390,7 +390,7 @@ internal object ChannelProfilePatch {
                     value
                         ?.takeIf { it.isString }
                         ?.asString("")
-                        ?.takeIf(nicknamePattern::matches)
+                        ?.takeIf(legacyCompatibleNicknamePattern::matches)
                         ?: invalid("/displayName/value")
                 DisplayNamePatch.Override(text)
             }

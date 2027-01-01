@@ -242,8 +242,9 @@ class BadgeAwardConsumerTest {
 
     @Test
     fun `equipment visibility helper hides hidden badges from non-owners`() {
-        val publicSlot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.PUBLIC)
-        val hiddenSlot = EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.HIDDEN)
+        val publicSlot =
+            EquippedBadgeSlot(0, newProfileId(), newProfileId(), BadgeOwnershipVisibility.PUBLIC, true)
+        val hiddenSlot = publicSlot.copy(badgeVisibility = BadgeOwnershipVisibility.HIDDEN)
         assertThat(ProfileEquipment(badgeSlots = listOf(publicSlot)).visibleTo(owner = false).badgeSlots)
             .containsExactly(publicSlot)
         assertThat(ProfileEquipment(badgeSlots = listOf(hiddenSlot)).visibleTo(owner = true).badgeSlots)

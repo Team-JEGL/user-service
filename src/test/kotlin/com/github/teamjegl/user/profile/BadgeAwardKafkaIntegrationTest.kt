@@ -176,8 +176,10 @@ class BadgeAwardKafkaIntegrationTest {
         val titleAward = newProfileId()
         val titleId = newProfileId()
         send(award1, grantEvent(newProfileId(), award1, badgeId, ownerId, sequence = 1L))
+        val exposure = DefinitionExposure(DefinitionVisibility.PUBLIC, 1)
+        badgeOwnership.recordDefinitionExposure(DefinitionExposureChange(newProfileId(), badgeId, exposure))
         titleOwnership.recordGrant(
-            TitleAwardGrant(newProfileId(), titleAward, titleId, ownerId, 1L, GRANTED_AT),
+            TitleAwardGrant(newProfileId(), titleAward, titleId, ownerId, 1L, GRANTED_AT, exposure),
         )
         await().atMost(TIMEOUT).untilAsserted { assertThat(status(award1)).isEqualTo("ACTIVE") }
 

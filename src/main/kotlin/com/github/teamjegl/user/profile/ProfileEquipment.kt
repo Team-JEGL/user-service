@@ -1,6 +1,7 @@
 package com.github.teamjegl.user.profile
 
 import com.fasterxml.jackson.annotation.JsonIgnore
+import com.fasterxml.jackson.annotation.JsonInclude
 import org.springframework.http.CacheControl
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
@@ -30,13 +31,18 @@ data class EquippedBadgeSlot(
     val awardId: UUID,
     val badgeId: UUID,
     @get:JsonIgnore val badgeVisibility: BadgeOwnershipVisibility,
+    @get:JsonIgnore val definitionPublic: Boolean = false,
 ) {
-    fun visibleTo(owner: Boolean): Boolean = owner || badgeVisibility == BadgeOwnershipVisibility.PUBLIC
+    @get:JsonIgnore
+    val ownerDisplays: Boolean get() = badgeVisibility == BadgeOwnershipVisibility.PUBLIC
+
+    fun visibleTo(owner: Boolean): Boolean = owner || (ownerDisplays && definitionPublic)
 }
 
 data class EquippedTitle(
     val awardId: UUID,
     val titleId: UUID,
+    @get:JsonIgnore val definitionPublic: Boolean = false,
 )
 
 enum class ProfileThemeSource {
@@ -57,11 +63,17 @@ data class ProfileAppearance(
     val titleStyleTitleId: UUID?,
 )
 
+data class PublicProfileMaskedItems(
+    val badge: Boolean,
+    val title: Boolean,
+)
+
 data class PublicProfileEquipment(
     val badgeSlotCount: Int = DEFAULT_BADGE_SLOT_COUNT,
     val primarySlotIndex: Int = PRIMARY_BADGE_SLOT_INDEX,
     val badgeSlots: List<EquippedBadgeSlot> = emptyList(),
     val equippedTitle: EquippedTitle? = null,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL) val maskedItems: PublicProfileMaskedItems? = null,
 )
 
 data class ProfileEquipment(
@@ -77,18 +89,32 @@ data class ProfileEquipment(
         owner: Boolean,
         includeBadges: Boolean = true,
     ): ProfileEquipment =
-        when {
-            owner -> this
-            !includeBadges -> copy(badgeSlots = emptyList())
-            else -> copy(badgeSlots = badgeSlots.filter { it.visibleTo(owner = false) })
+        if (owner) {
+            this
+        } else {
+            copy(
+                badgeSlots = badgeSlots.filter { includeBadges && it.visibleTo(owner = false) },
+                equippedTitle = equippedTitle?.takeIf { it.definitionPublic },
+            )
         }
 
-    fun publicCardEquipment(): PublicProfileEquipment =
+    fun maskedItems(includeBadges: Boolean): PublicProfileMaskedItems? {
+        val badge =
+            includeBadges &&
+                badgeSlots.any {
+                    it.ownerDisplays && !it.definitionPublic
+                }
+        val title = equippedTitle?.definitionPublic == false
+        return if (badge || title) PublicProfileMaskedItems(badge, title) else null
+    }
+
+    fun publicCardEquipment(maskedItems: PublicProfileMaskedItems? = null): PublicProfileEquipment =
         PublicProfileEquipment(
             badgeSlotCount = badgeSlotCount,
             primarySlotIndex = primarySlotIndex,
             badgeSlots = badgeSlots,
             equippedTitle = equippedTitle,
+            maskedItems = maskedItems,
         )
 
     fun appearance(): ProfileAppearance {
@@ -203,79 +229,14 @@ class ProfileEquipmentStore(
     fun load(userId: UUID): ProfileEquipment = loadSnapshot(userId).equipment
 
     fun loadSnapshot(userId: UUID): ProfileEquipmentSnapshot {
-        val rows =
-            jdbc
-                .sql(
-                    """
-                    select
-                        p.user_id,
-                        p.revision,
-                        e.version as equipment_version,
-                        e.badge_slot_count,
-                        e.primary_slot_index,
-                        e.equipped_title_award_id,
-                        e.equipped_title_id,
-                        t.status as title_status,
-                        s.slot_index,
-                        s.award_id,
-                        s.badge_id,
-                        o.badge_visibility
-                    from profile p
-                    left join profile_equipment e
-                        on e.user_id = p.user_id and e.scope_kind = :scope
-                    left join profile_title_ownership t
-                        on t.award_id = e.equipped_title_award_id and t.status = 'ACTIVE'
-                    left join profile_badge_slot s
-                        on s.equipment_id = e.equipment_id
-                    left join profile_badge_ownership o
-                        on o.award_id = s.award_id and o.status = 'ACTIVE'
-                    where p.user_id = :userId
-                    order by s.slot_index
-                    """.trimIndent(),
-                ).param("userId", userId)
-                .param("scope", GLOBAL_SCOPE)
-                .query { rs, _ -> rs.toEquipmentSnapshotRow() }
-                .list()
+        val rows = jdbc.snapshotRows(listOf(userId))
         val first = rows.firstOrNull() ?: throw ProfileProblem(HttpStatus.NOT_FOUND, "USER_PROFILE_NOT_FOUND")
         return ProfileEquipmentSnapshot(userId, first.revision, rows.toProfileEquipment())
     }
 
     fun loadByUserIds(userIds: Collection<UUID>): Map<UUID, ProfileEquipment> {
         if (userIds.isEmpty()) return emptyMap()
-        val rows =
-            jdbc
-                .sql(
-                    """
-                    select
-                        p.user_id,
-                        p.revision,
-                        e.version as equipment_version,
-                        e.badge_slot_count,
-                        e.primary_slot_index,
-                        e.equipped_title_award_id,
-                        e.equipped_title_id,
-                        t.status as title_status,
-                        s.slot_index,
-                        s.award_id,
-                        s.badge_id,
-                        o.badge_visibility
-                    from profile p
-                    left join profile_equipment e
-                        on e.user_id = p.user_id and e.scope_kind = :scope
-                    left join profile_title_ownership t
-                        on t.award_id = e.equipped_title_award_id and t.status = 'ACTIVE'
-                    left join profile_badge_slot s
-                        on s.equipment_id = e.equipment_id
-                    left join profile_badge_ownership o
-                        on o.award_id = s.award_id and o.status = 'ACTIVE'
-                    where p.user_id in (:userIds)
-                    order by p.user_id, s.slot_index
-                    """.trimIndent(),
-                ).param("userIds", userIds)
-                .param("scope", GLOBAL_SCOPE)
-                .query { rs, _ -> rs.toEquipmentSnapshotRow() }
-                .list()
-        return rows.groupBy { it.userId }.mapValues { (_, group) -> group.toProfileEquipment() }
+        return jdbc.snapshotRows(userIds).groupBy { it.userId }.mapValues { (_, group) -> group.toProfileEquipment() }
     }
 
     fun activeBadgeCount(userId: UUID): Int = ownership.countActive(userId)
@@ -486,6 +447,45 @@ private fun JdbcClient.bumpEquipmentVersion(equipmentId: UUID) {
 
 private fun conflict(code: String): Nothing = throw ProfileProblem(HttpStatus.CONFLICT, code)
 
+private fun JdbcClient.snapshotRows(userIds: Collection<UUID>): List<EquipmentSnapshotRow> =
+    sql(
+        """
+        select
+            p.user_id,
+            p.revision,
+            e.version as equipment_version,
+            e.badge_slot_count,
+            e.primary_slot_index,
+            e.equipped_title_award_id,
+            e.equipped_title_id,
+            t.status as title_status,
+            s.slot_index,
+            s.award_id,
+            s.badge_id,
+            o.badge_visibility,
+            bdef.visibility as badge_exposure,
+            tdef.visibility as title_exposure
+        from profile p
+        left join profile_equipment e
+            on e.user_id = p.user_id and e.scope_kind = :scope
+        left join profile_title_ownership t
+            on t.award_id = e.equipped_title_award_id and t.status = 'ACTIVE'
+        left join profile_badge_slot s
+            on s.equipment_id = e.equipment_id
+        left join profile_badge_ownership o
+            on o.award_id = s.award_id and o.status = 'ACTIVE'
+        left join profile_definition_exposure bdef
+            on bdef.award_kind = 'BADGE' and bdef.definition_id = s.badge_id
+        left join profile_definition_exposure tdef
+            on tdef.award_kind = 'TITLE' and tdef.definition_id = e.equipped_title_id
+        where p.user_id in (:userIds)
+        order by p.user_id, s.slot_index
+        """.trimIndent(),
+    ).param("userIds", userIds)
+        .param("scope", GLOBAL_SCOPE)
+        .query { rs, _ -> rs.toEquipmentSnapshotRow() }
+        .list()
+
 private data class EquipmentSnapshotRow(
     val userId: UUID,
     val revision: Long,
@@ -499,6 +499,8 @@ private data class EquipmentSnapshotRow(
     val awardId: UUID?,
     val badgeId: UUID?,
     val badgeVisibility: BadgeOwnershipVisibility?,
+    val badgePublic: Boolean,
+    val titlePublic: Boolean,
 ) {
     fun toSlotOrNull(): EquippedBadgeSlot? =
         badgeVisibility?.let { visibility ->
@@ -507,12 +509,13 @@ private data class EquipmentSnapshotRow(
                 awardId = requireNotNull(awardId),
                 badgeId = requireNotNull(badgeId),
                 badgeVisibility = visibility,
+                definitionPublic = badgePublic,
             )
         }
 
     fun toTitleOrNull(): EquippedTitle? =
         if (titleStatus == TitleOwnershipStatus.ACTIVE && equippedTitleAwardId != null && equippedTitleId != null) {
-            EquippedTitle(equippedTitleAwardId, equippedTitleId)
+            EquippedTitle(equippedTitleAwardId, equippedTitleId, titlePublic)
         } else {
             null
         }
@@ -538,6 +541,8 @@ private fun ResultSet.toEquipmentSnapshotRow(): EquipmentSnapshotRow =
         primarySlotIndex = getObject("primary_slot_index", Int::class.javaObjectType),
         equippedTitleAwardId = getObject("equipped_title_award_id", UUID::class.java),
         equippedTitleId = getObject("equipped_title_id", UUID::class.java),
+        badgePublic = getString("badge_exposure") == "PUBLIC",
+        titlePublic = getString("title_exposure") == "PUBLIC",
         titleStatus = getString("title_status")?.let(TitleOwnershipStatus::valueOf),
         slotIndex = getObject("slot_index", Int::class.javaObjectType),
         awardId = getObject("award_id", UUID::class.java),

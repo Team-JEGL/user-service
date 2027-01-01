@@ -149,8 +149,8 @@ class TitleAwardEventHandlerTest {
         val badgeId = newProfileId()
         val titleAward = newProfileId()
         val titleId = newProfileId()
-        val hiddenBadge = EquippedBadgeSlot(0, badgeAward, badgeId, BadgeOwnershipVisibility.HIDDEN)
-        val equippedTitle = EquippedTitle(titleAward, titleId)
+        val hiddenBadge = EquippedBadgeSlot(0, badgeAward, badgeId, BadgeOwnershipVisibility.HIDDEN, true)
+        val equippedTitle = EquippedTitle(titleAward, titleId, definitionPublic = true)
         val equipment = ProfileEquipment(badgeSlots = listOf(hiddenBadge), equippedTitle = equippedTitle)
 
         val ownerAppearance = equipment.visibleTo(owner = true, includeBadges = false).appearance()
@@ -169,7 +169,7 @@ class TitleAwardEventHandlerTest {
 
         val publicBadgeEquipment =
             ProfileEquipment(
-                badgeSlots = listOf(EquippedBadgeSlot(0, badgeAward, badgeId, BadgeOwnershipVisibility.PUBLIC)),
+                badgeSlots = listOf(hiddenBadge.copy(badgeVisibility = BadgeOwnershipVisibility.PUBLIC)),
                 equippedTitle = equippedTitle,
             )
         val privateBadgeSetting = publicBadgeEquipment.visibleTo(owner = false, includeBadges = false)

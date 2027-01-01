@@ -105,6 +105,7 @@ data class ProfileSearchPage(
 internal fun Profile.publicView(
     viewer: UUID,
     follower: Boolean = false,
+    detail: Boolean = false,
 ): Map<String, Any?> =
     buildMap {
         val owner = userId == viewer
@@ -121,7 +122,8 @@ internal fun Profile.publicView(
             put("growth", growth)
         }
         if (badgeAllowed) put("representativeBadgeId", visibleEquipment.primarySlot()?.badgeId)
-        put("equipment", visibleEquipment.publicCardEquipment())
+        val masked = if (detail && !owner) equipment.maskedItems(badgeAllowed) else null
+        put("equipment", visibleEquipment.publicCardEquipment(masked))
         put("appearance", visibleEquipment.appearance())
     }
 

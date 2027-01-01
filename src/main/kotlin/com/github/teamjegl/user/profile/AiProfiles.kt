@@ -105,7 +105,11 @@ internal object AiProfileUpsertParser {
     }
 
     private fun parseNickname(node: JsonNode?): String =
-        node?.takeIf { it.isString }?.asString("")?.takeIf(nicknamePattern::matches) ?: invalid("/nickname")
+        node
+            ?.takeIf { it.isString }
+            ?.asString("")
+            ?.takeIf(legacyCompatibleNicknamePattern::matches)
+            ?: invalid("/nickname")
 
     private fun parseBio(node: JsonNode?): String? =
         when {

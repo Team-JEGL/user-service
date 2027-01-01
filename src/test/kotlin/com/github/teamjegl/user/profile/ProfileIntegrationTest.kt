@@ -96,7 +96,7 @@ class ProfileIntegrationTest {
             assertThat(hasProfile(account)).isTrue()
         }
         val previous = profiles.get(id)
-        assertThat(previous.nickname).matches("user_[0-9a-f]{15}")
+        assertThat(previous.nickname).matches("u_[0-9a-f]{8}")
         profiles.patch(id, previous.etag(), json.readTree("""{"nickname":"updated"}"""))
         send(account, body)
         val replayId = "01a22161-fe80-7000-8000-0000000ee003"
@@ -206,7 +206,7 @@ class ProfileIntegrationTest {
             consumer.subscribe(listOf("user.profile.events"))
             send(account, activation(account, event))
             await().atMost(Duration.ofSeconds(30)).until { hasProfile(account) }
-            val patch = json.readTree("""{"nickname":"private_name","bio":"private-bio"}""")
+            val patch = json.readTree("""{"nickname":"priv_name","bio":"private-bio"}""")
             profiles.patch(id, null, patch)
             profiles.patch(id, null, patch)
             val records = mutableListOf<ConsumerRecord<String, String>>()
@@ -647,7 +647,7 @@ class ProfileIntegrationTest {
     @Test
     fun `search matches maximum-length Korean nicknames by prefix and exactly`() {
         val prefix = "01a22161-fe80-7000-8000-00000000e51"
-        val nickname = "검".repeat(19) + "힣"
+        val nickname = "검".repeat(9) + "힣"
         val ids = (0..1).map { UUID.fromString("$prefix$it") }
         ids.forEachIndexed { index, id ->
             profiles.create(UUID.randomUUID(), id)
@@ -853,7 +853,7 @@ class ProfileIntegrationTest {
         val id = UUID.fromString(account)
         profiles.create(UUID.randomUUID(), id)
         stubToken("nickname-editor", account, "user.profile:write")
-        for (nickname in listOf("a", "ㄱ나", "hy-phen", "a".repeat(21))) {
+        for (nickname in listOf("a", "ㄱ나", "hy-phen", "a".repeat(11))) {
             patch("nickname-editor", "*", """{"nickname":"$nickname"}""").andExpect {
                 status { isBadRequest() }
                 jsonPath("$.errors[0].pointer") { value("/nickname") }
@@ -884,10 +884,64 @@ class ProfileIntegrationTest {
             .sql("update profile set nickname_changed_at = clock_timestamp() - interval '30 days' where user_id = :id")
             .param("id", id)
             .update()
-        val maxLengthNickname = "나".repeat(20)
+        val maxLengthNickname = "나".repeat(10)
         patch("nickname-editor", "*", """{"nickname":"$maxLengthNickname"}""").andExpect {
             status { isOk() }
             jsonPath("$.nickname") { value(maxLengthNickname) }
+        }
+    }
+
+    @Test
+    fun `legacy over-10-char nicknames remain readable, searchable, and preserved across unrelated updates`() {
+        val account = "01a22161-fe80-7000-8000-00000000e303"
+        val id = UUID.fromString(account)
+        profiles.create(UUID.randomUUID(), id)
+        val legacyLong = "legacy_nick_20_chars"
+        jdbc
+            .sql("update profile set nickname = :nickname, revision = 1 where user_id = :id")
+            .param("nickname", legacyLong)
+            .param("id", id)
+            .update()
+        stubToken("legacy-long-user", account, "user.profile:read user.profile:write user.profile.public:read")
+
+        mvc
+            .get(MY_PROFILE) { header(HttpHeaders.AUTHORIZATION, "Bearer legacy-long-user") }
+            .andExpect {
+                status { isOk() }
+                jsonPath("$.nickname") { value(legacyLong) }
+            }
+        mvc
+            .get("$PROFILE_COLLECTION/$account") {
+                header(HttpHeaders.AUTHORIZATION, "Bearer legacy-long-user")
+            }.andExpect {
+                status { isOk() }
+                jsonPath("$.nickname") { value(legacyLong) }
+            }
+        mvc
+            .get("$PROFILE_COLLECTION?query=$legacyLong") {
+                header(HttpHeaders.AUTHORIZATION, "Bearer legacy-long-user")
+            }.andExpect {
+                status { isOk() }
+                jsonPath("$.items[0].userId") { value(account) }
+                jsonPath("$.items[0].nickname") { value(legacyLong) }
+            }
+
+        patch("legacy-long-user", "*", """{"bio":"unrelated edit","preferences":{"locale":"en-US"}}""").andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value(legacyLong) }
+            jsonPath("$.bio") { value("unrelated edit") }
+            jsonPath("$.preferences.locale") { value("en-US") }
+        }
+        assertThat(profiles.get(id).nicknameChangedAt).isNull()
+
+        patch("legacy-long-user", "*", """{"nickname":"${"a".repeat(11)}"}""").andExpect {
+            status { isBadRequest() }
+            jsonPath("$.errors[0].pointer") { value("/nickname") }
+        }
+        val tenChars = "a".repeat(10)
+        patch("legacy-long-user", "*", """{"nickname":"$tenChars"}""").andExpect {
+            status { isOk() }
+            jsonPath("$.nickname") { value(tenChars) }
         }
     }
 

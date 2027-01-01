@@ -33,7 +33,10 @@ data class EquippedBadgeSlot(
     @get:JsonIgnore val badgeVisibility: BadgeOwnershipVisibility,
     @get:JsonIgnore val definitionPublic: Boolean = false,
 ) {
-    fun visibleTo(owner: Boolean): Boolean = owner || (badgeVisibility == BadgeOwnershipVisibility.PUBLIC && definitionPublic)
+    @get:JsonIgnore
+    val ownerDisplays: Boolean get() = badgeVisibility == BadgeOwnershipVisibility.PUBLIC
+
+    fun visibleTo(owner: Boolean): Boolean = owner || (ownerDisplays && definitionPublic)
 }
 
 data class EquippedTitle(
@@ -99,7 +102,7 @@ data class ProfileEquipment(
         val badge =
             includeBadges &&
                 badgeSlots.any {
-                    it.badgeVisibility == BadgeOwnershipVisibility.PUBLIC && !it.definitionPublic
+                    it.ownerDisplays && !it.definitionPublic
                 }
         val title = equippedTitle?.definitionPublic == false
         return if (badge || title) PublicProfileMaskedItems(badge, title) else null

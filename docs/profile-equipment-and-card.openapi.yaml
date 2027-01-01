@@ -395,6 +395,27 @@ components:
             $ref: "#/components/schemas/EquippedBadgeSlot"
         equippedTitle:
           $ref: "#/components/schemas/NullableEquippedTitle"
+        maskedItems:
+          $ref: "#/components/schemas/PublicProfileMaskedItems"
+    PublicProfileMaskedItems:
+      type: object
+      description: >-
+        Only on another user's detail card, for otherwise visible equipment without a
+        confirmed PUBLIC definition (D-V41-132). Its slots, representative badge and
+        appearance match unequipped values. Never sent for owner-hidden items, self,
+        search or channel cards.
+      required: [badge, title]
+      additionalProperties: false
+      properties:
+        badge:
+          type: boolean
+        title:
+          type: boolean
+      anyOf:
+        - properties:
+            badge: {enum: [true]}
+        - properties:
+            title: {enum: [true]}
     ProfileEquipmentPatch:
       type: object
       minProperties: 1

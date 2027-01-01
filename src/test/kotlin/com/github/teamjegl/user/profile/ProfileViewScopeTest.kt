@@ -92,8 +92,36 @@ class ProfileViewScopeTest {
         assertThat(appearance.path("themeBadgeId").isNull).isTrue()
     }
 
+    @Test
+    fun `only detail marks definitions after field and award privacy checks`() {
+        val title = EquippedTitle(newProfileId(), newProfileId())
+        for (setting in Visibility.entries) {
+            for (display in BadgeOwnershipVisibility.entries) {
+                val slot = EquippedBadgeSlot(0, awardId, badgeId, display)
+                val equipped = profile(ProfileEquipment(badgeSlots = listOf(slot), equippedTitle = title), setting)
+                val empty = profile(ProfileEquipment(), setting)
+                for (follower in listOf(false, true)) {
+                    assertThat(cards(equipped, viewerId, follower)).isEqualTo(cards(empty, viewerId, follower))
+                    val detail = tree(equipped.publicView(viewerId, follower, detail = true))
+                    val badge = setting.visibleTo(false, follower) && display == BadgeOwnershipVisibility.PUBLIC
+                    assertThat(detail.at("/equipment/maskedItems"))
+                        .isEqualTo(json.readTree("""{"badge":$badge,"title":true}"""))
+                    assertThat(detail.toString())
+                        .doesNotContain("$awardId", "$badgeId", "${title.awardId}", "${title.titleId}")
+                }
+                val own = tree(equipped.publicView(ownerId, detail = true))
+                assertThat(own.toString())
+                    .contains("$awardId", "${title.titleId}")
+                    .doesNotContain("maskedItems", "definitionPublic")
+            }
+        }
+    }
+
     private fun equipment(visibility: BadgeOwnershipVisibility) =
-        ProfileEquipment(version = 1, badgeSlots = listOf(EquippedBadgeSlot(0, awardId, badgeId, visibility)))
+        ProfileEquipment(
+            version = 1,
+            badgeSlots = listOf(EquippedBadgeSlot(0, awardId, badgeId, visibility, definitionPublic = true)),
+        )
 
     private fun profile(
         equipment: ProfileEquipment,

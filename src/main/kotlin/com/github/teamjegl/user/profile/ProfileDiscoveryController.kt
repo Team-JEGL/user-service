@@ -40,7 +40,7 @@ class ProfileDiscoveryController(
         return ResponseEntity
             .ok()
             .cacheControl(CacheControl.noStore())
-            .body(profile.publicView(viewerId, follower))
+            .body(profile.publicView(viewerId, follower, detail = true))
     }
 
     @GetMapping(PROFILE_COLLECTION)

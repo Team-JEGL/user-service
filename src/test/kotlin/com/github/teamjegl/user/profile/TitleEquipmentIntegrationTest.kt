@@ -570,11 +570,68 @@ class TitleEquipmentIntegrationTest {
         }
     }
 
+    @Test
+    fun `legacy equipment follows latest exposure without resurrecting revoked items`() {
+        val owner = newProfileId()
+        val viewer = newProfileId()
+        val definition = newProfileId()
+        val badge = newProfileId()
+        val title = newProfileId()
+        profiles.create(newProfileId(), owner)
+        grantBadge(owner, badge, definition, BadgeOwnershipVisibility.PUBLIC, null)
+        grantTitle(owner, title, definition, null)
+        stubToken("legacy-owner", owner.toString(), "user.profile:read user.profile:write")
+        stubToken("legacy-viewer", viewer.toString(), "user.profile.public:read")
+        patchEquipment(
+            "legacy-owner",
+            "*",
+            """{"badgeSlots":[{"slotIndex":0,"awardId":"$badge"}],"equippedTitleAwardId":"$title"}""",
+        ).andExpect { status { isOk() } }
+
+        fun detail() =
+            mvc
+                .get("$PROFILE_COLLECTION/$owner") {
+                    header(HttpHeaders.AUTHORIZATION, "Bearer legacy-viewer")
+                }.andExpect { status { isOk() } }
+                .andReturn()
+                .response.contentAsString
+
+        val legacy = detail()
+        assertThat(legacy).doesNotContain("$definition", "$badge", "$title", "definitionPublic")
+        assertThat(json.readTree(legacy).at("/equipment/maskedItems"))
+            .isEqualTo(json.readTree("""{"badge":true,"title":true}"""))
+        assertThat(
+            profiles
+                .get(owner)
+                .equipment.equippedTitle
+                ?.awardId,
+        ).isEqualTo(title)
+        assertThat(profiles.get(owner).representativeBadgeId).isEqualTo(definition)
+
+        fun change(
+            visibility: DefinitionVisibility,
+            version: Long,
+        ) = DefinitionExposureChange(newProfileId(), definition, DefinitionExposure(visibility, version))
+
+        badgeOwnership.recordDefinitionExposure(change(DefinitionVisibility.PUBLIC, 2))
+        assertThat(detail()).contains("$badge").doesNotContain("$title")
+        badgeOwnership.recordDefinitionExposure(change(DefinitionVisibility.HIDDEN, 4))
+        badgeOwnership.recordDefinitionExposure(change(DefinitionVisibility.PUBLIC, 3))
+        assertThat(detail()).isEqualTo(legacy)
+        titleOwnership.deactivateAward(title, TitleOwnershipStatus.REVOKED)
+        titleOwnership.recordDefinitionExposure(change(DefinitionVisibility.PUBLIC, 5))
+        assertThat(json.readTree(detail()).at("/equipment/maskedItems"))
+            .isEqualTo(json.readTree("""{"badge":true,"title":false}"""))
+        badgeOwnership.deactivateAward(badge, BadgeOwnershipStatus.REVOKED)
+        assertThat(detail()).doesNotContain("maskedItems", "$definition", "$badge", "$title")
+    }
+
     private fun grantBadge(
         userId: UUID,
         awardId: UUID,
         badgeId: UUID,
         visibility: BadgeOwnershipVisibility,
+        exposure: DefinitionExposure? = DefinitionExposure(DefinitionVisibility.PUBLIC, 1),
     ) {
         badgeOwnership.recordGrant(
             BadgeAwardGrant(
@@ -587,6 +644,7 @@ class TitleEquipmentIntegrationTest {
                 awardSequence = 1L,
                 sourceType = "ADMIN_GRANT",
                 sourceId = newProfileId(),
+                definitionExposure = exposure,
                 grantedAt = Instant.parse("2026-12-14T08:00:00Z"),
             ),
         )
@@ -596,6 +654,7 @@ class TitleEquipmentIntegrationTest {
         userId: UUID,
         awardId: UUID,
         titleId: UUID,
+        exposure: DefinitionExposure? = DefinitionExposure(DefinitionVisibility.PUBLIC, 1),
     ) {
         titleOwnership.recordGrant(
             TitleAwardGrant(
@@ -604,37 +663,11 @@ class TitleEquipmentIntegrationTest {
                 titleId = titleId,
                 userId = userId,
                 version = 1L,
+                definitionExposure = exposure,
                 grantedAt = Instant.parse("2026-12-14T08:00:00Z"),
             ),
         )
     }
-
-    private fun titleAwardEvent(
-        eventId: UUID,
-        awardId: UUID,
-        titleId: UUID,
-        userId: UUID,
-    ): String =
-        """
-        {
-          "specversion":"1.0",
-          "id":"$eventId",
-          "source":"/reward-service",
-          "type":"title.award.granted.v1",
-          "subject":"title-award/$awardId",
-          "time":"2026-12-14T08:00:00Z",
-          "datacontenttype":"application/json",
-          "dataschema":"urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
-          "partitionkey":"$awardId",
-          "data":{
-            "awardId":"$awardId",
-            "titleId":"$titleId",
-            "userId":"$userId",
-            "version":1,
-            "grantedAt":"2026-12-14T08:00:00Z"
-          }
-        }
-        """.trimIndent()
 
     private fun getEquipment(token: String) =
         mvc.get(MY_EQUIPMENT) {
@@ -690,3 +723,30 @@ class TitleEquipmentIntegrationTest {
         }
     }
 }
+
+private fun titleAwardEvent(
+    eventId: UUID,
+    awardId: UUID,
+    titleId: UUID,
+    userId: UUID,
+): String =
+    """
+    {
+      "specversion":"1.0",
+      "id":"$eventId",
+      "source":"/reward-service",
+      "type":"title.award.granted.v1",
+      "subject":"title-award/$awardId",
+      "time":"2026-12-14T08:00:00Z",
+      "datacontenttype":"application/json",
+      "dataschema":"urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
+      "partitionkey":"$awardId",
+      "data":{
+        "awardId":"$awardId",
+        "titleId":"$titleId",
+        "userId":"$userId",
+        "version":1,
+        "grantedAt":"2026-12-14T08:00:00Z"
+      }
+    }
+    """.trimIndent()
